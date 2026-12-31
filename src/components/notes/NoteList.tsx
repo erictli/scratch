@@ -168,7 +168,10 @@ const NoteItemWithMenu = memo(function NoteItemWithMenu({
     try {
       const folder = await notesService.getNotesFolder();
       if (folder) {
-        const filepath = `${folder}/${id}.md`;
+        const sep = folder.includes("\\") ? "\\" : "/";
+        const trimmedFolder = folder.replace(/[\\/]+$/, "");
+        const rel = id.replace(/\//g, sep);
+        const filepath = `${trimmedFolder}${sep}${rel}.md`;
         await invoke("copy_to_clipboard", { text: filepath });
       }
     } catch (error) {

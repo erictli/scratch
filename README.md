@@ -55,7 +55,7 @@ Download the latest `.AppImage` or `.deb` from [Releases](https://github.com/aon
 
 **Prerequisites:** Node.js 18+, Rust 1.70+
 
-**macOS:** Xcode Command Line Tools · **Windows:** WebView2 Runtime (pre-installed on Windows 11)
+**macOS:** Xcode Command Line Tools · **Windows:** WebView2 Runtime (pre-installed on Windows 11) · **Linux (Ubuntu/Debian):** `build-essential libwebkit2gtk-4.1-dev libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev pkg-config patchelf`
 
 ```bash
 git clone https://github.com/aonath/Gatuto.git
@@ -89,7 +89,7 @@ Gatuto is designed to be usable without a mouse. Here are the essentials to get 
 | `Cmd+=/-/0`       | Zoom in/out/reset      |
 | `↑/↓`             | Navigate notes         |
 
-**Note:** On Windows, use `Ctrl` instead of `Cmd` for all shortcuts.
+**Note:** On Windows and Linux, use `Ctrl` instead of `Cmd` for all shortcuts.
 
 Many more shortcuts and features are available in the app—explore via the command palette (`Cmd+P` / `Ctrl+P`) or view the full reference in Settings → Shortcuts.
 

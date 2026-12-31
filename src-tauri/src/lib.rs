@@ -3622,50 +3622,67 @@ async fn git_push_with_upstream(state: State<'_, AppState>) -> Result<git::GitRe
     }
 }
 
-// Check if Claude CLI is installed
+// Expand PATH with common CLI install locations so spawned tools work even when launched from GUI
 fn get_expanded_path() -> String {
-    let system_path = std::env::var("PATH").unwrap_or_default();
-    let home = std::env::var("HOME").unwrap_or_else(|_| String::new());
+    let system_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = Vec::new();
 
-    if home.is_empty() {
-        return system_path;
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            if !profile.is_empty() {
+                let p = PathBuf::from(&profile);
+                dirs.push(p.join(".local").join("bin"));
+                dirs.push(p.join(".bun").join("bin"));
+                dirs.push(p.join(".volta").join("bin"));
+            }
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.is_empty() {
+                dirs.push(PathBuf::from(&appdata).join("npm"));
+            }
+        }
+        if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
+            if !local_appdata.is_empty() {
+                dirs.push(PathBuf::from(&local_appdata).join("Programs").join("Ollama"));
+            }
+        }
     }
 
-    // Common locations for node-installed CLIs (nvm, volta, fnm, mise, homebrew, global npm)
-    let candidate_dirs = vec![
-        format!("{home}/.nvm/versions/node"),
-        format!("{home}/.fnm/node-versions"),
-        format!("{home}/.local/share/mise/installs/node"),
-    ];
-    let static_dirs = vec![
-        format!("{home}/.bun/bin"),
-        format!("{home}/.volta/bin"),
-        format!("{home}/.local/bin"),
-        "/usr/local/bin".to_string(),
-        "/opt/homebrew/bin".to_string(),
-    ];
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = std::env::var("HOME").unwrap_or_default();
+        if !home.is_empty() {
+            // Prefer well-known static locations (e.g. ~/.local/bin for native CLI installs)
+            dirs.push(PathBuf::from(format!("{home}/.bun/bin")));
+            dirs.push(PathBuf::from(format!("{home}/.volta/bin")));
+            dirs.push(PathBuf::from(format!("{home}/.local/bin")));
+            dirs.push(PathBuf::from("/usr/local/bin"));
+            dirs.push(PathBuf::from("/opt/homebrew/bin"));
 
-    let mut expanded = Vec::new();
-
-    // Prefer well-known static locations (e.g. ~/.local/bin for native CLI installs)
-    for dir in static_dirs {
-        expanded.push(dir);
-    }
-
-    // Then scan nvm/fnm node version dirs containing a bin/ folder
-    for base in &candidate_dirs {
-        if let Ok(entries) = std::fs::read_dir(base) {
-            for entry in entries.flatten() {
-                let bin_path = entry.path().join("bin");
-                if bin_path.exists() {
-                    expanded.push(bin_path.to_string_lossy().to_string());
+            // Scan nvm/fnm/mise node version dirs containing a bin/ folder
+            let candidate_dirs = [
+                format!("{home}/.nvm/versions/node"),
+                format!("{home}/.fnm/node-versions"),
+                format!("{home}/.local/share/mise/installs/node"),
+            ];
+            for base in &candidate_dirs {
+                if let Ok(entries) = std::fs::read_dir(base) {
+                    for entry in entries.flatten() {
+                        let bin_path = entry.path().join("bin");
+                        if bin_path.exists() {
+                            dirs.push(bin_path);
+                        }
+                    }
                 }
             }
         }
     }
 
-    expanded.push(system_path);
-    expanded.join(":")
+    dirs.extend(std::env::split_paths(&system_path));
+    std::env::join_paths(dirs)
+        .map(|joined| joined.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| system_path.to_string_lossy().into_owned())
 }
 
 /// Create a `Command` that hides the console window on Windows.

@@ -70,73 +70,9 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: v__VERSION__
-          releaseName: "Scratch v__VERSION__"
+          releaseName: "Gatuto v__VERSION__"
           releaseBody: "See the release page for full details. Download the app for your platform below."
           releaseDraft: true
           prerelease: false
           updaterJsonPreferNsis: true
           args: ${{ matrix.args }}
-
-  # The deb ships as "scratch", which collides with an unrelated package in
-  # the Ubuntu repos (#119). Repack it as "scratch-notes" after all platform
-  # builds finish, re-sign it, and point the updater manifest at the new
-  # asset. Runs last so the latest.json swap can't race the matrix jobs.
-  rename-deb-package:
-    needs: build-and-release
-    runs-on: ubuntu-22.04
-
-    steps:
-      # Don't persist the git token: npm ci runs lifecycle scripts, and the
-      # gh/signer steps below only use env vars
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-          cache: npm
-
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Repack deb as scratch-notes and update release assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          version=$(node -p "require('./package.json').version")
-          tag="v${version}"
-          old_deb="Scratch_${version}_amd64.deb"
-          new_deb="scratch-notes_${version}_amd64.deb"
-          work=$(mktemp -d)
-
-          gh release download "$tag" --pattern "$old_deb" --dir "$work"
-          gh release download "$tag" --pattern latest.json --dir "$work"
-
-          # Replaces (without Conflicts) lets dpkg take over the files of an
-          # installed old-name deb, so in-app updates keep working for
-          # existing users.
-          dpkg-deb -R "$work/$old_deb" "$work/pkg"
-          sed -i 's/^Package: scratch$/Package: scratch-notes/' "$work/pkg/DEBIAN/control"
-          grep -q '^Package: scratch-notes$' "$work/pkg/DEBIAN/control"
-          echo "Replaces: scratch" >> "$work/pkg/DEBIAN/control"
-          dpkg-deb -b --root-owner-group "$work/pkg" "$work/$new_deb"
-
-          # Re-sign the repacked deb and swap the updater manifest entry;
-          # the signer CLI reads the key and password from the env vars.
-          npm run tauri -- signer sign "$work/$new_deb"
-          jq --arg sig "$(cat "$work/${new_deb}.sig")" \
-             --arg url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/${new_deb}" \
-             '.platforms["linux-x86_64-deb"].url = $url
-              | .platforms["linux-x86_64-deb"].signature = $sig' \
-             "$work/latest.json" > "$work/latest.json.new"
-          mv "$work/latest.json.new" "$work/latest.json"
-
-          gh release upload "$tag" "$work/$new_deb" "$work/${new_deb}.sig" --clobber
-          gh release upload "$tag" "$work/latest.json" --clobber
-          gh release delete-asset "$tag" "$old_deb" -y
-          gh release delete-asset "$tag" "${old_deb}.sig" -y
