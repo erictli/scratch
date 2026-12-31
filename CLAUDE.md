@@ -1,8 +1,8 @@
-# Scratch - Development Guide
+# Gatuto - Development Guide
 
 ## Project Overview
 
-Scratch is a cross-platform markdown note-taking app for macOS, Windows, and Linux, built with Tauri v2 (Rust backend) + React/TypeScript/Tailwind (frontend) + TipTap (WYSIWYG editor) + Tantivy (full-text search).
+Gatuto is a cross-platform markdown note-taking app (fork of [erictli/scratch](https://github.com/erictli/scratch)) for macOS, Windows, and Linux, built with Tauri v2 (Rust backend) + React/TypeScript/Tailwind (frontend) + TipTap (WYSIWYG editor) + Tantivy (full-text search).
 
 ## Commands
 

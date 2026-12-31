@@ -105,7 +105,7 @@ pub enum TextDirection {
     Rtl,
 }
 
-// A linked source folder tracked by Scratch
+// A linked source folder tracked by Gatuto
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkedFolder {
@@ -805,7 +805,7 @@ fn strip_markdown(text: &str) -> String {
 }
 
 /// Directories to exclude from note discovery and ID resolution (app-internal, always excluded).
-const EXCLUDED_DIRS: &[&str] = &[".git", ".scratch", ".obsidian", ".trash", "assets"];
+const EXCLUDED_DIRS: &[&str] = &[".git", ".scratch", ".gatuto", ".obsidian", ".trash", "assets"];
 
 /// Default user-configurable directories to ignore (common build/dependency folders).
 const DEFAULT_IGNORED_DIRS: &[&str] = &[
@@ -1942,7 +1942,7 @@ async fn create_note(target_folder: Option<String>, state: State<'_, AppState>) 
 }
 
 /// Validate a relative folder path against traversal attacks
-const RESERVED_FOLDER_NAMES: &[&str] = &[".git", ".scratch", ".obsidian", ".trash", "assets"];
+const RESERVED_FOLDER_NAMES: &[&str] = &[".git", ".scratch", ".gatuto", ".obsidian", ".trash", "assets"];
 
 fn validate_folder_path(path: &str) -> Result<(), String> {
     if path.contains('\\') {
@@ -3700,28 +3700,28 @@ fn check_cli_exists(command_name: &str, path: &str) -> Result<bool, String> {
     Ok(check_output.status.success())
 }
 
-/// Marker comment embedded in CLI wrapper scripts installed by Scratch.
+/// Marker comment embedded in CLI wrapper scripts installed by Gatuto.
 /// Used to identify and validate our own wrapper before modifying or removing it.
 #[cfg(target_os = "macos")]
-const SCRATCH_CLI_MARKER: &str = "# SCRATCH_CLI_WRAPPER";
+const GATUTO_CLI_MARKER: &str = "# GATUTO_CLI_WRAPPER";
 
 /// Returns the path where the CLI script should be installed (macOS only).
 /// Checks PATH for Homebrew bin first, then falls back to architecture detection.
-/// Apple Silicon: /opt/homebrew/bin/scratch
-/// Intel: /usr/local/bin/scratch
+/// Apple Silicon: /opt/homebrew/bin/gatuto
+/// Intel: /usr/local/bin/gatuto
 #[cfg(target_os = "macos")]
 fn cli_target_path() -> PathBuf {
     // Check if the user's PATH contains /opt/homebrew/bin (Homebrew on Apple Silicon)
     if let Ok(path_var) = std::env::var("PATH") {
         if path_var.split(':').any(|p| p == "/opt/homebrew/bin") {
-            return PathBuf::from("/opt/homebrew/bin/scratch");
+            return PathBuf::from("/opt/homebrew/bin/gatuto");
         }
     }
     // Fall back to architecture detection
     if std::env::consts::ARCH == "aarch64" {
-        return PathBuf::from("/opt/homebrew/bin/scratch");
+        return PathBuf::from("/opt/homebrew/bin/gatuto");
     }
-    PathBuf::from("/usr/local/bin/scratch")
+    PathBuf::from("/usr/local/bin/gatuto")
 }
 
 #[tauri::command]
@@ -3737,7 +3737,7 @@ fn get_cli_status() -> Result<CliStatus, String> {
         }
         // Verify this is our wrapper (has marker) and points to the current binary
         let content = std::fs::read_to_string(&target).unwrap_or_default();
-        if !content.contains(SCRATCH_CLI_MARKER) {
+        if !content.contains(GATUTO_CLI_MARKER) {
             // Foreign binary at this path — don't claim it as ours
             return Ok(CliStatus { supported: true, installed: false, path: None });
         }
@@ -3775,9 +3775,9 @@ fn install_cli() -> Result<String, String> {
         if target.exists() || target.symlink_metadata().is_ok() {
             // Only remove if it's our wrapper (contains marker)
             let content = std::fs::read_to_string(&target).unwrap_or_default();
-            if !content.contains(SCRATCH_CLI_MARKER) {
+            if !content.contains(GATUTO_CLI_MARKER) {
                 return Err(format!(
-                    "A different 'scratch' command already exists at {}. Remove it manually to install the Scratch CLI.",
+                    "A different 'gatuto' command already exists at {}. Remove it manually to install the Gatuto CLI.",
                     target.display()
                 ));
             }
@@ -3797,7 +3797,7 @@ fn install_cli() -> Result<String, String> {
         // the terminal is not blocked waiting for the GUI app to exit.
         let script = format!(
             "#!/bin/sh\n{}\nnohup {} \"$@\" >/dev/null 2>&1 &\n",
-            SCRATCH_CLI_MARKER,
+            GATUTO_CLI_MARKER,
             escaped_exe
         );
         std::fs::write(&target, script.as_bytes())
@@ -3824,9 +3824,9 @@ fn uninstall_cli() -> Result<(), String> {
         let target = cli_target_path();
         if target.exists() || target.symlink_metadata().is_ok() {
             let content = std::fs::read_to_string(&target).unwrap_or_default();
-            if !content.contains(SCRATCH_CLI_MARKER) {
+            if !content.contains(GATUTO_CLI_MARKER) {
                 return Err(format!(
-                    "File at {} was not installed by Scratch. Refusing to remove.",
+                    "File at {} was not installed by Gatuto. Refusing to remove.",
                     target.display()
                 ));
             }
