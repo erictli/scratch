@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef, lazy, Suspense } from "react";
 import { toast } from "sonner";
 import { NotesProvider, useNotes } from "./context/NotesContext";
 import { ThemeProvider, useTheme } from "./context/ThemeContext";
@@ -11,8 +11,6 @@ import { SIDEBAR_DEFAULT_PX } from "./lib/sidebar";
 import { Editor } from "./components/editor/Editor";
 import type { Editor as TiptapEditor } from "@tiptap/react";
 import { FolderPicker } from "./components/layout/FolderPicker";
-import { CommandPalette } from "./components/command-palette/CommandPalette";
-import { SettingsPage } from "./components/settings";
 import {
   SpinnerIcon,
   ClaudeIcon,
@@ -20,10 +18,31 @@ import {
   OpenCodeIcon,
   OllamaIcon,
 } from "./components/icons";
-import { AiEditModal } from "./components/ai/AiEditModal";
 import { AiResponseToast } from "./components/ai/AiResponseToast";
-import { KeyboardShortcutsModal } from "./components/shortcuts/KeyboardShortcutsModal";
-import { PreviewApp } from "./components/preview/PreviewApp";
+
+const CommandPalette = lazy(() =>
+  import("./components/command-palette/CommandPalette").then((m) => ({
+    default: m.CommandPalette,
+  })),
+);
+const SettingsPage = lazy(() =>
+  import("./components/settings").then((m) => ({ default: m.SettingsPage })),
+);
+const AiEditModal = lazy(() =>
+  import("./components/ai/AiEditModal").then((m) => ({
+    default: m.AiEditModal,
+  })),
+);
+const KeyboardShortcutsModal = lazy(() =>
+  import("./components/shortcuts/KeyboardShortcutsModal").then((m) => ({
+    default: m.KeyboardShortcutsModal,
+  })),
+);
+const PreviewApp = lazy(() =>
+  import("./components/preview/PreviewApp").then((m) => ({
+    default: m.PreviewApp,
+  })),
+);
 import {
   check as checkForUpdate,
   type Update,
@@ -456,7 +475,7 @@ function AppContent() {
       <div className="h-full min-h-0 flex items-center justify-center bg-bg-secondary">
         <div className="text-text-muted/70 text-sm flex items-center gap-1.5 font-medium">
           <SpinnerIcon className="w-4.5 h-4.5 stroke-[1.5] animate-spin" />
-          Initializing Scratch...
+          Initializing Gatuto...
         </div>
       </div>
     );
@@ -470,7 +489,9 @@ function AppContent() {
     <>
       <div className="h-full min-h-0 flex bg-bg text-text overflow-hidden">
         {view === "settings" ? (
-          <SettingsPage onBack={closeSettings} />
+          <Suspense fallback={null}>
+            <SettingsPage onBack={closeSettings} />
+          </Suspense>
         ) : (
           <>
             <div
@@ -504,31 +525,43 @@ function AppContent() {
         />
       )}
 
-      <KeyboardShortcutsModal
-        open={shortcutsOpen}
-        onClose={() => setShortcutsOpen(false)}
-      />
+      {shortcutsOpen && (
+        <Suspense fallback={null}>
+          <KeyboardShortcutsModal
+            open={shortcutsOpen}
+            onClose={() => setShortcutsOpen(false)}
+          />
+        </Suspense>
+      )}
 
-      <CommandPalette
-        open={paletteOpen}
-        onClose={handleClosePalette}
-        onOpenSettings={toggleSettings}
-        onOpenShortcuts={() => setShortcutsOpen(true)}
-        onOpenAiModal={(provider) => {
-          setAiProvider(provider);
-          setAiModalOpen(true);
-        }}
-        focusMode={focusMode}
-        onToggleFocusMode={toggleFocusMode}
-        editorRef={editorRef}
-      />
-      <AiEditModal
-        open={aiModalOpen}
-        provider={aiProvider}
-        onBack={handleBackToPalette}
-        onExecute={handleAiEdit}
-        isExecuting={aiEditing}
-      />
+      {paletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={paletteOpen}
+            onClose={handleClosePalette}
+            onOpenSettings={toggleSettings}
+            onOpenShortcuts={() => setShortcutsOpen(true)}
+            onOpenAiModal={(provider) => {
+              setAiProvider(provider);
+              setAiModalOpen(true);
+            }}
+            focusMode={focusMode}
+            onToggleFocusMode={toggleFocusMode}
+            editorRef={editorRef}
+          />
+        </Suspense>
+      )}
+      {aiModalOpen && (
+        <Suspense fallback={null}>
+          <AiEditModal
+            open={aiModalOpen}
+            provider={aiProvider}
+            onBack={handleBackToPalette}
+            onExecute={handleAiEdit}
+            isExecuting={aiEditing}
+          />
+        </Suspense>
+      )}
 
       {/* AI Editing Overlay */}
       {aiEditing && (
@@ -603,7 +636,7 @@ function UpdateToast({
     try {
       await update.downloadAndInstall();
       toast.dismiss(toastId);
-      toast.success("Update installed! Restart Scratch to apply.", {
+      toast.success("Update installed! Restart Gatuto to apply.", {
         duration: Infinity,
         closeButton: true,
       });
@@ -669,7 +702,9 @@ function App() {
       <ThemeProvider>
         <Toaster />
         <TooltipProvider>
-          <PreviewApp filePath={decodeURIComponent(previewFile)} />
+          <Suspense fallback={null}>
+            <PreviewApp filePath={decodeURIComponent(previewFile)} />
+          </Suspense>
         </TooltipProvider>
       </ThemeProvider>
     );

@@ -9,7 +9,16 @@ import {
   type ReactNode,
 } from "react";
 import { listen } from "@tauri-apps/api/event";
-import type { Note, NoteMetadata } from "../types/note";
+import type {
+  Note,
+  NoteMetadata,
+  LinkedFolder,
+  Project,
+  ProjectGroup,
+  SidebarGroupBy,
+  SidebarSortBy,
+  SidebarSortDir,
+} from "../types/note";
 import * as notesService from "../services/notes";
 import type { SearchResult } from "../services/notes";
 
@@ -20,6 +29,11 @@ interface NotesDataContextValue {
   selectedNoteId: string | null;
   currentNote: Note | null;
   notesFolder: string | null;
+  linkedFolders: LinkedFolder[];
+  projects: Project[];
+  sidebarGroupBy: SidebarGroupBy;
+  sidebarSortBy: SidebarSortBy;
+  sidebarSortDir: SidebarSortDir;
   isLoading: boolean;
   error: string | null;
   searchQuery: string;
@@ -51,6 +65,39 @@ interface NotesActionsContextValue {
   renameFolder: (oldPath: string, newName: string) => Promise<void>;
   moveNote: (id: string, targetFolder: string) => Promise<void>;
   moveFolder: (path: string, targetParent: string) => Promise<void>;
+  linkFolder: (path: string) => Promise<LinkedFolder | null>;
+  unlinkFolder: (folderId: string) => Promise<void>;
+  openFileInWorkspace: (path: string) => Promise<void>;
+  createProject: (name: string, color?: string) => Promise<Project | null>;
+  renameProject: (projectId: string, name: string) => Promise<void>;
+  deleteProject: (projectId: string) => Promise<void>;
+  assignNoteToProject: (noteId: string, projectId: string | null) => Promise<void>;
+  assignNotesToProject: (
+    noteIds: string[],
+    projectId: string | null,
+    groupId?: string | null,
+  ) => Promise<void>;
+  assignFolderToProject: (
+    folderTarget: string,
+    projectId: string | null,
+    groupId?: string | null,
+  ) => Promise<number>;
+  createProjectGroup: (projectId: string, name: string) => Promise<ProjectGroup | null>;
+  renameProjectGroup: (projectId: string, groupId: string, name: string) => Promise<void>;
+  deleteProjectGroup: (projectId: string, groupId: string) => Promise<void>;
+  moveGroupToProject: (
+    sourceProjectId: string,
+    groupId: string,
+    targetProjectId: string,
+  ) => Promise<void>;
+  mergeGroupIntoGroup: (
+    sourceProjectId: string,
+    sourceGroupId: string,
+    targetProjectId: string,
+    targetGroupId: string,
+  ) => Promise<void>;
+  setSidebarGroupBy: (mode: SidebarGroupBy) => Promise<void>;
+  setSidebarSort: (sortBy: SidebarSortBy, sortDir: SidebarSortDir) => Promise<void>;
 }
 
 const NotesDataContext = createContext<NotesDataContextValue | null>(null);
@@ -61,6 +108,11 @@ export function NotesProvider({ children }: { children: ReactNode }) {
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
   const [currentNote, setCurrentNote] = useState<Note | null>(null);
   const [notesFolder, setNotesFolderState] = useState<string | null>(null);
+  const [linkedFolders, setLinkedFolders] = useState<LinkedFolder[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [sidebarGroupBy, setSidebarGroupByState] = useState<SidebarGroupBy>("folders");
+  const [sidebarSortBy, setSidebarSortByState] = useState<SidebarSortBy>("modified");
+  const [sidebarSortDir, setSidebarSortDirState] = useState<SidebarSortDir>("desc");
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
@@ -149,12 +201,18 @@ export function NotesProvider({ children }: { children: ReactNode }) {
 
   const createNote = useCallback(async () => {
     try {
-      // Derive target folder from the selected note's parent path
+      // Derive target folder from the selected note's parent path (preserving linked folder prefix)
       let targetFolder: string | undefined;
       if (selectedNoteIdRef.current) {
-        const lastSlash = selectedNoteIdRef.current.lastIndexOf("/");
+        const cur = selectedNoteIdRef.current;
+        const colonIdx = cur.indexOf("::");
+        const prefix = colonIdx >= 0 ? cur.substring(0, colonIdx + 2) : "";
+        const rel = colonIdx >= 0 ? cur.substring(colonIdx + 2) : cur;
+        const lastSlash = rel.lastIndexOf("/");
         if (lastSlash > 0) {
-          targetFolder = selectedNoteIdRef.current.substring(0, lastSlash);
+          targetFolder = `${prefix}${rel.substring(0, lastSlash)}`;
+        } else if (prefix) {
+          targetFolder = prefix;
         }
       }
       const note = await notesService.createNote(targetFolder);
@@ -370,7 +428,11 @@ export function NotesProvider({ children }: { children: ReactNode }) {
   const createFolderAction = useCallback(
     async (parentPath: string, name: string) => {
       try {
-        const fullPath = parentPath ? `${parentPath}/${name}` : name;
+        const fullPath = !parentPath
+          ? name
+          : parentPath.endsWith("::")
+            ? `${parentPath}${name}`
+            : `${parentPath}/${name}`;
         await notesService.createFolder(fullPath);
         await refreshNotes();
       } catch (err) {
@@ -409,12 +471,15 @@ export function NotesProvider({ children }: { children: ReactNode }) {
       try {
         await notesService.renameFolder(oldPath, newName);
 
-        // Compute new folder path
-        const lastSlash = oldPath.lastIndexOf("/");
+        // Compute new folder path (preserving linked folder prefix)
+        const colonIdx = oldPath.indexOf("::");
+        const prefix = colonIdx >= 0 ? oldPath.substring(0, colonIdx + 2) : "";
+        const rel = colonIdx >= 0 ? oldPath.substring(colonIdx + 2) : oldPath;
+        const lastSlash = rel.lastIndexOf("/");
         const newPath =
           lastSlash >= 0
-            ? `${oldPath.substring(0, lastSlash)}/${newName}`
-            : newName;
+            ? `${prefix}${rel.substring(0, lastSlash)}/${newName}`
+            : `${prefix}${newName}`;
         const oldPrefix = oldPath + "/";
         const newPrefix = newPath + "/";
 
@@ -507,14 +572,284 @@ export function NotesProvider({ children }: { children: ReactNode }) {
     try {
       await notesService.setNotesFolder(path);
       setNotesFolderState(path);
-      // Start file watcher after setting folder
-      await notesService.startFileWatcher();
+      const [notesList, foldersList] = await Promise.all([
+        notesService.listNotes(),
+        notesService.getLinkedFolders(),
+        notesService.startFileWatcher(),
+      ]);
+      setNotes(notesList);
+      setLinkedFolders(foldersList);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to set notes folder"
       );
     }
   }, []);
+
+  const linkFolderAction = useCallback(async (path: string): Promise<LinkedFolder | null> => {
+    try {
+      const linked = await notesService.linkFolder(path);
+      const [foldersList, notesList, primary] = await Promise.all([
+        notesService.getLinkedFolders(),
+        notesService.listNotes(),
+        notesService.getNotesFolder(),
+      ]);
+      setLinkedFolders(foldersList);
+      setNotes(notesList);
+      if (primary) setNotesFolderState(primary);
+      return linked;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to link folder");
+      return null;
+    }
+  }, []);
+
+  const unlinkFolderAction = useCallback(async (folderId: string) => {
+    try {
+      await notesService.unlinkFolder(folderId);
+      const [foldersList, notesList, projectsList, primary] = await Promise.all([
+        notesService.getLinkedFolders(),
+        notesService.listNotes(),
+        notesService.getProjects(),
+        notesService.getNotesFolder(),
+      ]);
+      setLinkedFolders(foldersList);
+      setNotes(notesList);
+      setProjects(projectsList);
+      setNotesFolderState(primary);
+      // Clear selection if selected note was in the unlinked folder
+      setSelectedNoteId((prevId) => {
+        if (prevId && !notesList.some((n) => n.id === prevId)) {
+          setCurrentNote(null);
+          return null;
+        }
+        return prevId;
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to unlink folder");
+      throw err;
+    }
+  }, []);
+
+  const openFileInWorkspaceAction = useCallback(
+    async (path: string) => {
+      try {
+        const noteId = await notesService.openFileInWorkspace(path);
+        const [foldersList, notesList, primary] = await Promise.all([
+          notesService.getLinkedFolders(),
+          notesService.listNotes(),
+          notesService.getNotesFolder(),
+        ]);
+        setLinkedFolders(foldersList);
+        setNotes(notesList);
+        if (primary) setNotesFolderState(primary);
+        await selectNote(noteId);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to open file");
+        throw err;
+      }
+    },
+    [selectNote],
+  );
+
+  const createProjectAction = useCallback(
+    async (name: string, color?: string): Promise<Project | null> => {
+      try {
+        const created = await notesService.createProject(name, color);
+        const projectsList = await notesService.getProjects();
+        setProjects(projectsList);
+        return created;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to create project");
+        throw err;
+      }
+    },
+    [],
+  );
+
+  const renameProjectAction = useCallback(async (projectId: string, name: string) => {
+    try {
+      await notesService.renameProject(projectId, name);
+      const projectsList = await notesService.getProjects();
+      setProjects(projectsList);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to rename project");
+      throw err;
+    }
+  }, []);
+
+  const deleteProjectAction = useCallback(async (projectId: string) => {
+    try {
+      await notesService.deleteProject(projectId);
+      const projectsList = await notesService.getProjects();
+      setProjects(projectsList);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete project");
+      throw err;
+    }
+  }, []);
+
+  const assignNoteToProjectAction = useCallback(
+    async (noteId: string, projectId: string | null) => {
+      try {
+        await notesService.assignNoteToProject(noteId, projectId);
+        const projectsList = await notesService.getProjects();
+        setProjects(projectsList);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to assign project");
+        throw err;
+      }
+    },
+    [],
+  );
+
+  const assignNotesToProjectAction = useCallback(
+    async (
+      noteIds: string[],
+      projectId: string | null,
+      groupId: string | null = null,
+    ) => {
+      try {
+        await notesService.assignNotesToProject(noteIds, projectId, groupId);
+        const projectsList = await notesService.getProjects();
+        setProjects(projectsList);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to assign notes");
+        throw err;
+      }
+    },
+    [],
+  );
+
+  const assignFolderToProjectAction = useCallback(
+    async (
+      folderTarget: string,
+      projectId: string | null,
+      groupId: string | null = null,
+    ): Promise<number> => {
+      try {
+        const count = await notesService.assignFolderToProject(
+          folderTarget,
+          projectId,
+          groupId,
+        );
+        const projectsList = await notesService.getProjects();
+        setProjects(projectsList);
+        return count;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to assign folder");
+        throw err;
+      }
+    },
+    [],
+  );
+
+  const createProjectGroupAction = useCallback(
+    async (projectId: string, name: string): Promise<ProjectGroup | null> => {
+      try {
+        const created = await notesService.createProjectGroup(projectId, name);
+        const projectsList = await notesService.getProjects();
+        setProjects(projectsList);
+        return created;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to create group");
+        throw err;
+      }
+    },
+    [],
+  );
+
+  const renameProjectGroupAction = useCallback(
+    async (projectId: string, groupId: string, name: string) => {
+      try {
+        await notesService.renameProjectGroup(projectId, groupId, name);
+        const projectsList = await notesService.getProjects();
+        setProjects(projectsList);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to rename group");
+        throw err;
+      }
+    },
+    [],
+  );
+
+  const deleteProjectGroupAction = useCallback(
+    async (projectId: string, groupId: string) => {
+      try {
+        await notesService.deleteProjectGroup(projectId, groupId);
+        const projectsList = await notesService.getProjects();
+        setProjects(projectsList);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to delete group");
+        throw err;
+      }
+    },
+    [],
+  );
+
+  const moveGroupToProjectAction = useCallback(
+    async (sourceProjectId: string, groupId: string, targetProjectId: string) => {
+      try {
+        await notesService.moveGroupToProject(
+          sourceProjectId,
+          groupId,
+          targetProjectId,
+        );
+        const projectsList = await notesService.getProjects();
+        setProjects(projectsList);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to move group");
+        throw err;
+      }
+    },
+    [],
+  );
+
+  const mergeGroupIntoGroupAction = useCallback(
+    async (
+      sourceProjectId: string,
+      sourceGroupId: string,
+      targetProjectId: string,
+      targetGroupId: string,
+    ) => {
+      try {
+        await notesService.mergeGroupIntoGroup(
+          sourceProjectId,
+          sourceGroupId,
+          targetProjectId,
+          targetGroupId,
+        );
+        const projectsList = await notesService.getProjects();
+        setProjects(projectsList);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to merge group");
+        throw err;
+      }
+    },
+    [],
+  );
+
+  const setSidebarGroupByAction = useCallback(async (mode: SidebarGroupBy) => {
+    setSidebarGroupByState(mode);
+    try {
+      await notesService.setSidebarGroupBy(mode);
+    } catch (err) {
+      console.error("Failed to save sidebar grouping:", err);
+    }
+  }, []);
+
+  const setSidebarSortAction = useCallback(
+    async (sortBy: SidebarSortBy, sortDir: SidebarSortDir) => {
+      setSidebarSortByState(sortBy);
+      setSidebarSortDirState(sortDir);
+      try {
+        await notesService.setSidebarSort(sortBy, sortDir);
+      } catch (err) {
+        console.error("Failed to save sidebar sort:", err);
+      }
+    },
+    [],
+  );
 
   // Update local state only (backend already initialized the folder).
   // Used when the CLI sets the notes folder and emits an event.
@@ -601,13 +936,29 @@ export function NotesProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     async function init() {
       try {
-        const folder = await notesService.getNotesFolder();
+        const [folder, foldersList, projectsList, groupBy, sortTuple] = await Promise.all([
+          notesService.getNotesFolder(),
+          notesService.getLinkedFolders(),
+          notesService.getProjects(),
+          notesService.getSidebarGroupBy(),
+          notesService.getSidebarSort(),
+        ]);
         setNotesFolderState(folder);
-        if (folder) {
-          const notesList = await notesService.listNotes();
+        setLinkedFolders(foldersList);
+        setProjects(projectsList);
+        setSidebarGroupByState(groupBy);
+        setSidebarSortByState(sortTuple[0]);
+        setSidebarSortDirState(sortTuple[1]);
+        if (folder || foldersList.length > 0) {
+          const [notesList, pendingNoteId] = await Promise.all([
+            notesService.listNotes(),
+            notesService.takePendingNoteId(),
+            notesService.startFileWatcher(),
+          ]);
           setNotes(notesList);
-          // Start file watcher
-          await notesService.startFileWatcher();
+          if (pendingNoteId) {
+            selectNote(pendingNoteId);
+          }
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to initialize");
@@ -616,6 +967,37 @@ export function NotesProvider({ children }: { children: ReactNode }) {
       }
     }
     init();
+  }, [selectNote]);
+
+  // Listen for linked-folders-changed events (e.g. when a .md file in a new folder is double-clicked)
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    listen("linked-folders-changed", async () => {
+      if (cancelled) return;
+      try {
+        const [foldersList, notesList, projectsList, primary] = await Promise.all([
+          notesService.getLinkedFolders(),
+          notesService.listNotes(),
+          notesService.getProjects(),
+          notesService.getNotesFolder(),
+        ]);
+        if (cancelled) return;
+        setLinkedFolders(foldersList);
+        setNotes(notesList);
+        setProjects(projectsList);
+        if (primary) setNotesFolderState(primary);
+      } catch (err) {
+        console.error("Failed to refresh linked folders:", err);
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, []);
 
   // Listen for file change events and notify if current note changed externally
@@ -673,13 +1055,6 @@ export function NotesProvider({ children }: { children: ReactNode }) {
     };
   }, [selectNote, refreshNotes]);
 
-  // Refresh notes when folder changes
-  useEffect(() => {
-    if (notesFolder) {
-      refreshNotes();
-    }
-  }, [notesFolder, refreshNotes]);
-
   // Memoize data context value to prevent unnecessary re-renders
   const dataValue = useMemo<NotesDataContextValue>(
     () => ({
@@ -687,6 +1062,11 @@ export function NotesProvider({ children }: { children: ReactNode }) {
       selectedNoteId,
       currentNote,
       notesFolder,
+      linkedFolders,
+      projects,
+      sidebarGroupBy,
+      sidebarSortBy,
+      sidebarSortDir,
       isLoading,
       error,
       searchQuery,
@@ -700,6 +1080,11 @@ export function NotesProvider({ children }: { children: ReactNode }) {
       selectedNoteId,
       currentNote,
       notesFolder,
+      linkedFolders,
+      projects,
+      sidebarGroupBy,
+      sidebarSortBy,
+      sidebarSortDir,
       isLoading,
       error,
       searchQuery,
@@ -733,6 +1118,22 @@ export function NotesProvider({ children }: { children: ReactNode }) {
       renameFolder: renameFolderAction,
       moveNote: moveNoteAction,
       moveFolder: moveFolderAction,
+      linkFolder: linkFolderAction,
+      unlinkFolder: unlinkFolderAction,
+      openFileInWorkspace: openFileInWorkspaceAction,
+      createProject: createProjectAction,
+      renameProject: renameProjectAction,
+      deleteProject: deleteProjectAction,
+      assignNoteToProject: assignNoteToProjectAction,
+      assignNotesToProject: assignNotesToProjectAction,
+      assignFolderToProject: assignFolderToProjectAction,
+      createProjectGroup: createProjectGroupAction,
+      renameProjectGroup: renameProjectGroupAction,
+      deleteProjectGroup: deleteProjectGroupAction,
+      moveGroupToProject: moveGroupToProjectAction,
+      mergeGroupIntoGroup: mergeGroupIntoGroupAction,
+      setSidebarGroupBy: setSidebarGroupByAction,
+      setSidebarSort: setSidebarSortAction,
     }),
     [
       selectNote,
@@ -755,6 +1156,22 @@ export function NotesProvider({ children }: { children: ReactNode }) {
       renameFolderAction,
       moveNoteAction,
       moveFolderAction,
+      linkFolderAction,
+      unlinkFolderAction,
+      openFileInWorkspaceAction,
+      createProjectAction,
+      renameProjectAction,
+      deleteProjectAction,
+      assignNoteToProjectAction,
+      assignNotesToProjectAction,
+      assignFolderToProjectAction,
+      createProjectGroupAction,
+      renameProjectGroupAction,
+      deleteProjectGroupAction,
+      moveGroupToProjectAction,
+      mergeGroupIntoGroupAction,
+      setSidebarGroupByAction,
+      setSidebarSortAction,
     ]
   );
 

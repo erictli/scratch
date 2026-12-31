@@ -1,12 +1,14 @@
-# Scratch
+# Gatuto
 
-<img src="docs/app-icon.png" alt="Scratch" width="128" height="128" style="border-radius: 22px; margin-bottom: 8px;">
+> Fork de [erictli/scratch](https://github.com/erictli/scratch) con modificaciones para adecuarse a mi estilo de uso: arranque rápido (indexación incremental en segundo plano y carga diferida), múltiples carpetas enlazadas, proyectos y grupos de notas, editores embebidos de Draw.io y Excalidraw offline, y mejoras en listas.
+
+<img src="docs/app-icon.png" alt="Gatuto" width="128" height="128" style="border-radius: 22px; margin-bottom: 8px;">
 
 A minimalist, offline-first markdown note-taking app for macOS, Windows, and Linux.
 
 ![macOS](https://img.shields.io/badge/platform-macOS-lightgrey) ![Windows](https://img.shields.io/badge/platform-Windows-blue) ![Linux](https://img.shields.io/badge/platform-Linux-orange)
 
-[Website](https://www.ericli.io/scratch) · [Releases](https://github.com/erictli/scratch/releases)
+[Releases](https://github.com/aonath/Gatuto/releases) · [Upstream Scratch](https://github.com/erictli/scratch)
 
 ## Features
 
@@ -37,26 +39,17 @@ A minimalist, offline-first markdown note-taking app for macOS, Windows, and Lin
 
 ### macOS
 
-**Homebrew (Recommended)**
-
-```bash
-brew tap erictli/tap
-brew install --cask erictli/tap/scratch
-```
-
-**Manual Download**
-
-1. Download the latest `.dmg` from [Releases](https://github.com/erictli/scratch/releases)
-2. Open the DMG and drag Scratch to Applications
-3. Open Scratch from Applications
+1. Download the latest `.dmg` from [Releases](https://github.com/aonath/Gatuto/releases)
+2. Open the DMG and drag Gatuto to Applications
+3. Open Gatuto from Applications
 
 ### Windows
 
-Download the latest `.exe` installer from [Releases](https://github.com/erictli/scratch/releases) and run it. WebView2 will be downloaded automatically if needed.
+Download the latest `.exe` installer from [Releases](https://github.com/aonath/Gatuto/releases) and run it. WebView2 will be downloaded automatically if needed.
 
 ### Linux
 
-Download the latest `.AppImage` or `.deb` from [Releases](https://github.com/erictli/scratch/releases).
+Download the latest `.AppImage` or `.deb` from [Releases](https://github.com/aonath/Gatuto/releases).
 
 ### From Source
 
@@ -65,8 +58,8 @@ Download the latest `.AppImage` or `.deb` from [Releases](https://github.com/eri
 **macOS:** Xcode Command Line Tools · **Windows:** WebView2 Runtime (pre-installed on Windows 11)
 
 ```bash
-git clone https://github.com/erictli/scratch.git
-cd scratch
+git clone https://github.com/aonath/Gatuto.git
+cd Gatuto
 npm install
 npm run tauri dev      # Development
 npm run tauri build    # Production build
@@ -74,7 +67,7 @@ npm run tauri build    # Production build
 
 ## Keyboard Shortcuts
 
-Scratch is designed to be usable without a mouse. Here are the essentials to get started:
+Gatuto is designed to be usable without a mouse. Here are the essentials to get started:
 
 | Shortcut          | Action                 |
 | ----------------- | ---------------------- |
@@ -104,13 +97,9 @@ Many more shortcuts and features are available in the app—explore via the comm
 
 [Tauri](https://tauri.app/) · [React](https://react.dev/) · [TipTap](https://tiptap.dev/) · [Tailwind CSS](https://tailwindcss.com/) · [Tantivy](https://github.com/quickwit-oss/tantivy)
 
-## Contributing
+## About this Fork
 
-Scratch is mostly stable and intentionally minimal, so I'm no longer monitoring issues and PRs regularly. You're welcome to open them, but I can't guarantee I'll get to everything, and it may take a while when I do.
-
-What makes Scratch special is its minimal feature set and focus on user experience. We're not trying to build Obsidian or Notion, so not every feature will be a fit. If you want to make major changes or take Scratch in a new direction, you should fork it – it's MIT licensed.
-
-**If you open a PR:** keep it small and focused, and try to address any CodeRabbit comments. I generally won't go back and forth with review comments – if I merge, I'll make any additional changes directly.
+Gatuto is a personal fork of [erictli/scratch](https://github.com/erictli/scratch) (MIT licensed), customized with features and workflow improvements tailored to my daily use.
 
 ## License
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { toast } from "sonner";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   DndContext,
@@ -22,6 +23,8 @@ import {
   AddNoteIcon,
   FolderPlusIcon,
   NoteIcon,
+  ArrowUpDownIcon,
+  ListMenuIcon,
 } from "../icons";
 import { mod, shift, isMac, isWindows } from "../../lib/platform";
 import * as notesService from "../../services/notes";
@@ -36,6 +39,19 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
     createNote,
     createFolder,
     notes,
+    projects,
+    sidebarGroupBy,
+    sidebarSortBy,
+    sidebarSortDir,
+    setSidebarGroupBy,
+    setSidebarSort,
+    linkFolder,
+    openFileInWorkspace,
+    createProject,
+    assignNotesToProject,
+    assignFolderToProject,
+    moveGroupToProject,
+    mergeGroupIntoGroup,
     search,
     searchQuery,
     clearSearch,
@@ -48,15 +64,85 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [folderDialogOpen, setFolderDialogOpen] = useState(false);
   const [folderDialogParent, setFolderDialogParent] = useState("");
+  const [projectDialogOpen, setProjectDialogOpen] = useState(false);
   const [foldersEnabled, setFoldersEnabled] = useState(true);
   const [dragLabel, setDragLabel] = useState<string | null>(null);
   const [dragCount, setDragCount] = useState(1);
-  const [multiSelectedNoteIds, setMultiSelectedNoteIds] = useState<Set<string>>(new Set());
+  // Unified multi-selection keys: "note:<id>", "folder:<path>", "linked:<folderId>", "group:<projId>::<grpId>"
+  const [multiSelectedKeys, setMultiSelectedKeys] = useState<Set<string>>(new Set());
   const [lastClickedNoteId, setLastClickedNoteId] = useState<string | null>(null);
   const debounceRef = useRef<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const multiSelectedRef = useRef(multiSelectedNoteIds) as RefObject<Set<string>>;
-  multiSelectedRef.current = multiSelectedNoteIds;
+  const multiSelectedRef = useRef(multiSelectedKeys) as RefObject<Set<string>>;
+  multiSelectedRef.current = multiSelectedKeys;
+
+  const assignSelectionToTarget = useCallback(
+    async (
+      keys: string[],
+      targetProjectId: string | null,
+      targetGroupId: string | null = null,
+    ) => {
+      const noteIds: string[] = [];
+      const folderTargets: string[] = [];
+      const groupEntries: Array<{ projectId: string; groupId: string }> = [];
+
+      for (const k of keys) {
+        if (k.startsWith("note:")) {
+          noteIds.push(k.slice(5));
+        } else if (k.startsWith("folder:")) {
+          folderTargets.push(k.slice(7));
+        } else if (k.startsWith("linked:")) {
+          folderTargets.push(`__linked__:${k.slice(7)}`);
+        } else if (k.startsWith("group:")) {
+          const rest = k.slice(6);
+          const sep = rest.indexOf("::");
+          if (sep > 0) {
+            groupEntries.push({
+              projectId: rest.slice(0, sep),
+              groupId: rest.slice(sep + 2),
+            });
+          }
+        }
+      }
+
+      if (noteIds.length > 0) {
+        await assignNotesToProject(noteIds, targetProjectId, targetGroupId);
+      }
+
+      for (const ft of folderTargets) {
+        await assignFolderToProject(ft, targetProjectId, targetGroupId);
+      }
+
+      for (const grp of groupEntries) {
+        if (targetProjectId && targetGroupId) {
+          await mergeGroupIntoGroup(
+            grp.projectId,
+            grp.groupId,
+            targetProjectId,
+            targetGroupId,
+          );
+        } else if (targetProjectId) {
+          await moveGroupToProject(grp.projectId, grp.groupId, targetProjectId);
+        } else {
+          // Moving group to "Sin proyecto" unassigns all its notes
+          const srcProj = projects.find((p) => p.id === grp.projectId);
+          const srcGrp = srcProj?.groups.find((g) => g.id === grp.groupId);
+          if (srcGrp && srcGrp.noteIds.length > 0) {
+            await assignNotesToProject(srcGrp.noteIds, null, null);
+          }
+        }
+      }
+
+      setMultiSelectedKeys(new Set());
+    },
+    [
+      assignNotesToProject,
+      assignFolderToProject,
+      moveGroupToProject,
+      mergeGroupIntoGroup,
+      projects,
+    ],
+  );
 
   // dnd-kit
   const sensors = useSensors(
@@ -65,27 +151,39 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
 
   const handleDragStart = useCallback((event: DragStartEvent) => {
     const data = event.active.data.current;
-    if (data?.type === "note") {
+    if (!data) return;
+
+    let key = data.key as string | undefined;
+    let label = "";
+
+    if (data.type === "note") {
       const noteId = data.id as string;
-      const leaf = noteId.includes("/")
+      key = key || `note:${noteId}`;
+      label = noteId.includes("/")
         ? noteId.substring(noteId.lastIndexOf("/") + 1)
         : noteId;
-      setDragLabel(leaf);
-
-      // Multi-select: if dragged note is in selection, drag all; otherwise reset
-      const selected = multiSelectedRef.current!;
-      if (selected.has(noteId) && selected.size > 1) {
-        setDragCount(selected.size);
-      } else {
-        setMultiSelectedNoteIds(new Set([noteId]));
-        setDragCount(1);
-      }
-    } else if (data?.type === "folder") {
+    } else if (data.type === "folder") {
       const path = data.path as string;
-      const name = path.includes("/")
+      key = key || `folder:${path}`;
+      label = path.includes("/")
         ? path.substring(path.lastIndexOf("/") + 1)
         : path;
-      setDragLabel(name);
+    } else if (data.type === "linked") {
+      const fid = data.folderId as string;
+      key = key || `linked:${fid}`;
+      label = (data.path as string) || fid;
+    } else if (data.type === "group") {
+      key = key || `group:${data.projectId}::${data.groupId}`;
+      label = (data.name as string) || "Grupo";
+    }
+
+    setDragLabel(label);
+
+    const selected = multiSelectedRef.current!;
+    if (key && selected.has(key) && selected.size > 1) {
+      setDragCount(selected.size);
+    } else if (key) {
+      setMultiSelectedKeys(new Set([key]));
       setDragCount(1);
     }
   }, []);
@@ -101,24 +199,63 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
       const overData = over.data.current;
       if (!activeData || !overData) return;
 
+      const activeKey =
+        (activeData.key as string | undefined) ||
+        (activeData.type === "note"
+          ? `note:${activeData.id}`
+          : activeData.type === "folder"
+            ? `folder:${activeData.path}`
+            : activeData.type === "linked"
+              ? `linked:${activeData.folderId}`
+              : activeData.type === "group"
+                ? `group:${activeData.projectId}::${activeData.groupId}`
+                : "");
+
+      const selected = multiSelectedRef.current!;
+      const draggedKeys =
+        activeKey && selected.has(activeKey) && selected.size > 1
+          ? Array.from(selected)
+          : activeKey
+            ? [activeKey]
+            : [];
+
+      // Dropping onto a Project or a Project Group
+      if (overData.type === "project" || overData.type === "group") {
+        const targetProjectId = (overData.projectId ?? null) as string | null;
+        const targetGroupId =
+          overData.type === "group"
+            ? ((overData.groupId ?? null) as string | null)
+            : null;
+        try {
+          await assignSelectionToTarget(draggedKeys, targetProjectId, targetGroupId);
+        } catch (error) {
+          console.error("Failed to assign selection:", error);
+          toast.error("No se pudo asignar al proyecto/grupo");
+        }
+        return;
+      }
+
       const targetFolder = overData.path as string;
 
       try {
         if (activeData.type === "note") {
           const noteId = activeData.id as string;
-          const selected = multiSelectedRef.current!;
+          const noteIds = draggedKeys
+            .filter((k) => k.startsWith("note:"))
+            .map((k) => k.slice(5));
 
-          // Batch move if multi-selected
-          if (selected.has(noteId) && selected.size > 1) {
-            const noteIds = Array.from(selected).filter((id) => {
-              const parent = id.includes("/")
-                ? id.substring(0, id.lastIndexOf("/"))
-                : "";
+          if (noteIds.length > 1) {
+            const toMove = noteIds.filter((id) => {
+              const colonIdx = id.indexOf("::");
+              const prefix = colonIdx >= 0 ? id.substring(0, colonIdx + 2) : "";
+              const rel = colonIdx >= 0 ? id.substring(colonIdx + 2) : id;
+              const lastSlash = rel.lastIndexOf("/");
+              const parent = lastSlash > 0 ? `${prefix}${rel.substring(0, lastSlash)}` : prefix;
               return parent !== targetFolder;
             });
-            if (noteIds.length === 0) return;
+            if (toMove.length === 0) return;
             let failures = 0;
-            for (const id of noteIds) {
+            for (const id of toMove) {
               try {
                 await moveNote(id, targetFolder);
               } catch {
@@ -128,14 +265,16 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
             if (failures > 0) {
               toast.error(`Failed to move ${failures} note(s)`);
             }
-            setMultiSelectedNoteIds(new Set());
+            setMultiSelectedKeys(new Set());
           } else {
-            const noteParent = noteId.includes("/")
-              ? noteId.substring(0, noteId.lastIndexOf("/"))
-              : "";
+            const colonIdx = noteId.indexOf("::");
+            const prefix = colonIdx >= 0 ? noteId.substring(0, colonIdx + 2) : "";
+            const rel = colonIdx >= 0 ? noteId.substring(colonIdx + 2) : noteId;
+            const lastSlash = rel.lastIndexOf("/");
+            const noteParent = lastSlash > 0 ? `${prefix}${rel.substring(0, lastSlash)}` : prefix;
             if (noteParent === targetFolder) return;
             await moveNote(noteId, targetFolder);
-            setMultiSelectedNoteIds(new Set());
+            setMultiSelectedKeys(new Set());
           }
         } else if (activeData.type === "folder") {
           const folderPath = activeData.path as string;
@@ -149,6 +288,7 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
             : "";
           if (folderParent === targetFolder) return;
           await moveFolder(folderPath, targetFolder);
+          setMultiSelectedKeys(new Set());
         }
 
         // Expand target folder so the moved item is visible
@@ -162,7 +302,7 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
         toast.error("Failed to move item");
       }
     },
-    [moveNote, moveFolder],
+    [moveNote, moveFolder, assignSelectionToTarget],
   );
 
   // Load folders setting
@@ -205,7 +345,7 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
         clearSearch();
       } else {
         // Opening search — clear multi-selection
-        setMultiSelectedNoteIds(new Set());
+        setMultiSelectedKeys(new Set());
       }
       return !prev;
     });
@@ -287,6 +427,67 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
     [createFolder, folderDialogParent],
   );
 
+  const handleLinkFolder = useCallback(async () => {
+    try {
+      const selected = await openDialog({
+        directory: true,
+        multiple: false,
+        title: "Enlazar carpeta de notas",
+      });
+      if (typeof selected === "string" && selected) {
+        const linked = await linkFolder(selected);
+        if (linked) {
+          toast.success(`Carpeta enlazada: ${linked.name}`);
+        }
+      }
+    } catch (error) {
+      console.error("Failed to link folder:", error);
+      toast.error("No se pudo enlazar la carpeta");
+    }
+  }, [linkFolder]);
+
+  const handleAddFile = useCallback(async () => {
+    try {
+      const selected = await openDialog({
+        directory: false,
+        multiple: false,
+        title: "Abrir archivo Markdown",
+        filters: [{ name: "Markdown", extensions: ["md", "markdown"] }],
+      });
+      if (typeof selected === "string" && selected) {
+        await openFileInWorkspace(selected);
+      }
+    } catch (error) {
+      console.error("Failed to open file:", error);
+      toast.error(
+        error instanceof Error ? error.message : "No se pudo abrir el archivo",
+      );
+    }
+  }, [openFileInWorkspace]);
+
+  const handleProjectDialogConfirm = useCallback(
+    async (name: string) => {
+      const colors = [
+        "#3b82f6",
+        "#10b981",
+        "#f59e0b",
+        "#ef4444",
+        "#8b5cf6",
+        "#ec4899",
+        "#06b6d4",
+      ];
+      try {
+        await createProject(name, colors[projects.length % colors.length]);
+        setProjectDialogOpen(false);
+        toast.success(`Proyecto "${name}" creado`);
+      } catch (error) {
+        console.error("Failed to create project:", error);
+        toast.error("No se pudo crear el proyecto");
+      }
+    },
+    [createProject, projects.length],
+  );
+
   // Listen for create-new-folder event (from command palette / keyboard shortcut)
   useEffect(() => {
     const handleCreateFolder = () => {
@@ -331,56 +532,177 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
               <SearchIcon className="w-4.25 h-4.25 stroke-[1.5]" />
             )}
           </IconButton>
-          {foldersEnabled ? (
-            <DropdownMenu.Root
-              open={plusMenuOpen}
-              onOpenChange={setPlusMenuOpen}
-            >
-              <DropdownMenu.Trigger asChild>
-                <IconButton
-                  variant="ghost"
-                  title="New Note or Folder"
-                >
-                  <PlusIcon className="w-5.25 h-5.25 stroke-[1.4]" />
-                </IconButton>
-              </DropdownMenu.Trigger>
-              <DropdownMenu.Portal>
-                <DropdownMenu.Content
-                  className="min-w-40 bg-bg border border-border rounded-md shadow-lg py-1 z-50"
-                  sideOffset={5}
-                  align="end"
-                  onCloseAutoFocus={(e) => e.preventDefault()}
-                >
+
+          {/* Sort dropdown button */}
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger asChild>
+              <IconButton variant="ghost" title="Ordenar notas">
+                <ArrowUpDownIcon className="w-4.25 h-4.25 stroke-[1.5]" />
+              </IconButton>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content
+                className="min-w-48 bg-bg border border-border rounded-md shadow-lg py-1 z-50"
+                sideOffset={5}
+                align="end"
+                onCloseAutoFocus={(e) => e.preventDefault()}
+              >
+                {(
+                  [
+                    {
+                      key: "modified",
+                      label: "Fecha de edición",
+                      defaultDir: "desc",
+                    },
+                    {
+                      key: "created",
+                      label: "Fecha de creación",
+                      defaultDir: "desc",
+                    },
+                    {
+                      key: "alpha",
+                      label: "Alfabéticamente",
+                      defaultDir: "asc",
+                    },
+                  ] as const
+                ).map(({ key, label, defaultDir }) => {
+                  const isActive = sidebarSortBy === key;
+                  const dirIndicator = isActive
+                    ? key === "alpha"
+                      ? sidebarSortDir === "asc"
+                        ? "A-Z"
+                        : "Z-A"
+                      : sidebarSortDir === "desc"
+                        ? "↓"
+                        : "↑"
+                    : null;
+                  return (
+                    <DropdownMenu.Item
+                      key={key}
+                      className="px-3 py-1.5 text-sm text-text cursor-pointer outline-none hover:bg-bg-muted focus:bg-bg-muted flex items-center gap-2"
+                      onSelect={() => {
+                        const nextDir = isActive
+                          ? sidebarSortDir === "desc"
+                            ? "asc"
+                            : "desc"
+                          : defaultDir;
+                        void setSidebarSort(key, nextDir);
+                      }}
+                    >
+                      <span className="flex-1">{label}</span>
+                      {dirIndicator && (
+                        <span className="text-xs text-text-muted">
+                          {dirIndicator} ✓
+                        </span>
+                      )}
+                    </DropdownMenu.Item>
+                  );
+                })}
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
+
+          {/* View / Group-by dropdown button */}
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger asChild>
+              <IconButton variant="ghost" title="Vista de la barra lateral">
+                <ListMenuIcon className="w-4.25 h-4.25 stroke-[1.5]" />
+              </IconButton>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content
+                className="min-w-40 bg-bg border border-border rounded-md shadow-lg py-1 z-50"
+                sideOffset={5}
+                align="end"
+                onCloseAutoFocus={(e) => e.preventDefault()}
+              >
+                {(
+                  [
+                    { key: "folders", label: "Carpetas" },
+                    { key: "projects", label: "Proyectos" },
+                    { key: "both", label: "Ambos" },
+                  ] as const
+                ).map(({ key, label }) => (
                   <DropdownMenu.Item
+                    key={key}
                     className="px-3 py-1.5 text-sm text-text cursor-pointer outline-none hover:bg-bg-muted focus:bg-bg-muted flex items-center gap-2"
-                    onSelect={() => createNote()}
+                    onSelect={() => void setSidebarGroupBy(key)}
                   >
-                    <AddNoteIcon className="w-4 h-4 stroke-[1.6]" />
-                    <span className="flex-1">New Note</span>
-                    <kbd className="text-xs text-text-muted ml-2">
-                      {mod}
-                      {isMac ? "" : "+"}N
-                    </kbd>
+                    <span className="flex-1">{label}</span>
+                    {sidebarGroupBy === key && (
+                      <span className="text-xs text-text-muted">✓</span>
+                    )}
                   </DropdownMenu.Item>
+                ))}
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
+
+          <DropdownMenu.Root
+            open={plusMenuOpen}
+            onOpenChange={setPlusMenuOpen}
+          >
+            <DropdownMenu.Trigger asChild>
+              <IconButton
+                variant="ghost"
+                title="Añadir nota, carpeta, archivo o proyecto"
+              >
+                <PlusIcon className="w-5.25 h-5.25 stroke-[1.4]" />
+              </IconButton>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content
+                className="min-w-48 bg-bg border border-border rounded-md shadow-lg py-1 z-50"
+                sideOffset={5}
+                align="end"
+                onCloseAutoFocus={(e) => e.preventDefault()}
+              >
+                <DropdownMenu.Item
+                  className="px-3 py-1.5 text-sm text-text cursor-pointer outline-none hover:bg-bg-muted focus:bg-bg-muted flex items-center gap-2"
+                  onSelect={() => createNote()}
+                >
+                  <AddNoteIcon className="w-4 h-4 stroke-[1.6]" />
+                  <span className="flex-1">Nueva nota</span>
+                  <kbd className="text-xs text-text-muted ml-2">
+                    {mod}
+                    {isMac ? "" : "+"}N
+                  </kbd>
+                </DropdownMenu.Item>
+                {foldersEnabled && (
                   <DropdownMenu.Item
                     className="px-3 py-1.5 text-sm text-text cursor-pointer outline-none hover:bg-bg-muted focus:bg-bg-muted flex items-center gap-2"
                     onSelect={handleNewFolder}
                   >
                     <FolderPlusIcon className="w-4 h-4 stroke-[1.6]" />
-                    New Folder
+                    Nueva subcarpeta
                   </DropdownMenu.Item>
-                </DropdownMenu.Content>
-              </DropdownMenu.Portal>
-            </DropdownMenu.Root>
-          ) : (
-            <IconButton
-              variant="ghost"
-              onClick={() => createNote()}
-              title={`New Note (${mod}${isMac ? "" : "+"}N)`}
-            >
-              <PlusIcon className="w-5.25 h-5.25 stroke-[1.4]" />
-            </IconButton>
-          )}
+                )}
+                <DropdownMenu.Separator className="h-px bg-border my-1" />
+                <DropdownMenu.Item
+                  className="px-3 py-1.5 text-sm text-text cursor-pointer outline-none hover:bg-bg-muted focus:bg-bg-muted flex items-center gap-2"
+                  onSelect={handleLinkFolder}
+                >
+                  <FolderPlusIcon className="w-4 h-4 stroke-[1.6]" />
+                  Enlazar carpeta...
+                </DropdownMenu.Item>
+                <DropdownMenu.Item
+                  className="px-3 py-1.5 text-sm text-text cursor-pointer outline-none hover:bg-bg-muted focus:bg-bg-muted flex items-center gap-2"
+                  onSelect={handleAddFile}
+                >
+                  <NoteIcon className="w-4 h-4 stroke-[1.6]" />
+                  Añadir archivo .md...
+                </DropdownMenu.Item>
+                <DropdownMenu.Separator className="h-px bg-border my-1" />
+                <DropdownMenu.Item
+                  className="px-3 py-1.5 text-sm text-text cursor-pointer outline-none hover:bg-bg-muted focus:bg-bg-muted flex items-center gap-2"
+                  onSelect={() => setProjectDialogOpen(true)}
+                >
+                  <PlusIcon className="w-4 h-4 stroke-[1.6]" />
+                  Nuevo proyecto...
+                </DropdownMenu.Item>
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
         </div>
       </div>
       {/* Scrollable area with search and notes */}
@@ -413,10 +735,11 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
 
         {/* Note list */}
         <NoteList
-          multiSelectedNoteIds={multiSelectedNoteIds}
-          setMultiSelectedNoteIds={setMultiSelectedNoteIds}
+          multiSelectedKeys={multiSelectedKeys}
+          setMultiSelectedKeys={setMultiSelectedKeys}
           lastClickedNoteId={lastClickedNoteId}
           setLastClickedNoteId={setLastClickedNoteId}
+          onAssignSelection={assignSelectionToTarget}
         />
       </div>
 
@@ -431,6 +754,16 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
         title="Create new folder"
         description="Enter a name for your new folder"
         confirmLabel="Create"
+      />
+
+      {/* Project name dialog */}
+      <FolderNameDialog
+        open={projectDialogOpen}
+        onOpenChange={setProjectDialogOpen}
+        onConfirm={handleProjectDialogConfirm}
+        title="Nuevo proyecto"
+        description="Ingresa un nombre para organizar tus notas"
+        confirmLabel="Crear"
       />
     </div>
 

@@ -3,7 +3,37 @@ export interface NoteMetadata {
   title: string;
   preview: string;
   modified: number;
+  created: number;
+  folderId: string;
+  folderName: string;
+  folderPath: string;
+  relPath: string;
 }
+
+export interface LinkedFolder {
+  id: string;
+  name: string;
+  path: string;
+}
+
+export interface ProjectGroup {
+  id: string;
+  name: string;
+  noteIds: string[];
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  color?: string;
+  noteIds: string[];
+  groups: ProjectGroup[];
+  linkedFolderIds: string[];
+}
+
+export type SidebarGroupBy = "folders" | "projects" | "both";
+export type SidebarSortBy = "modified" | "created" | "alpha";
+export type SidebarSortDir = "asc" | "desc";
 
 export interface Note {
   id: string;

@@ -9,6 +9,7 @@ import {
   type TreeItem,
 } from "../../lib/folderTree";
 import { FolderNameDialog } from "./FolderNameDialog";
+import { AssignProjectSubmenu } from "./AssignProjectSubmenu";
 import { cleanTitle } from "../../lib/utils";
 import { toast } from "sonner";
 import {
@@ -35,9 +36,15 @@ import {
   ArrowUpIcon,
 } from "../icons";
 import * as notesService from "../../services/notes";
-import type { FolderNode, NoteMetadata, Settings } from "../../types/note";
+import type {
+  FolderNode,
+  LinkedFolder,
+  NoteMetadata,
+  Project,
+  Settings,
+} from "../../types/note";
 
-const STORAGE_KEY = "scratch:collapsedFolders";
+const STORAGE_KEY = "gatuto:collapsedFolders";
 
 const menuItemClass =
   "px-3 py-1.5 text-sm text-text cursor-pointer outline-none hover:bg-bg-muted focus:bg-bg-muted flex items-center gap-2 rounded-sm";
@@ -75,6 +82,15 @@ interface FileItemProps {
   onDelete: (id: string) => void;
   onMoveToParent?: (id: string, targetFolder: string) => void;
   focusedItemKey?: string | null;
+  projects: Project[];
+  currentProjectId: string | null;
+  currentGroupId: string | null;
+  multiSelectedKeys: Set<string>;
+  onAssignSelection: (
+    keys: string[],
+    projectId: string | null,
+    groupId: string | null,
+  ) => Promise<void>;
 }
 
 const FileItem = memo(function FileItem({
@@ -90,17 +106,26 @@ const FileItem = memo(function FileItem({
   onDelete,
   onMoveToParent,
   focusedItemKey,
+  projects,
+  currentProjectId,
+  currentGroupId,
+  multiSelectedKeys,
+  onAssignSelection,
 }: FileItemProps) {
   const itemRef = useRef<HTMLDivElement>(null);
+  const itemKey = `note:${note.id}`;
   const handleClick = useCallback(
     (e: React.MouseEvent) => onNoteClick(note.id, e),
     [onNoteClick, note.id],
   );
 
-  // The parent folder for this note (empty string = root)
+  // The parent folder for this note (preserves folderId:: prefix for secondary linked folders)
   const noteParentFolder = useMemo(() => {
-    const lastSlash = note.id.lastIndexOf("/");
-    return lastSlash > 0 ? note.id.substring(0, lastSlash) : "";
+    const colonIdx = note.id.indexOf("::");
+    const prefix = colonIdx >= 0 ? note.id.substring(0, colonIdx + 2) : "";
+    const rel = colonIdx >= 0 ? note.id.substring(colonIdx + 2) : note.id;
+    const lastSlash = rel.lastIndexOf("/");
+    return lastSlash > 0 ? `${prefix}${rel.substring(0, lastSlash)}` : prefix;
   }, [note.id]);
 
   const {
@@ -109,9 +134,18 @@ const FileItem = memo(function FileItem({
     setNodeRef: setDragRef,
     isDragging,
   } = useDraggable({
-    id: `note:${note.id}`,
-    data: { type: "note", id: note.id },
+    id: itemKey,
+    data: { type: "note", id: note.id, key: itemKey },
   });
+
+  const targetKeys =
+    isMultiSelected && multiSelectedKeys.size > 1
+      ? Array.from(multiSelectedKeys)
+      : [itemKey];
+  const assignLabel =
+    targetKeys.length > 1
+      ? `Asignar ${targetKeys.length} elementos`
+      : "Asignar a proyecto";
 
   const { setNodeRef: setDropRef, isOver } = useDroppable({
     id: `drop-note:${note.id}`,
@@ -134,14 +168,15 @@ const FileItem = memo(function FileItem({
 
   const handleCopyFilepath = useCallback(async () => {
     try {
-      const folder = await notesService.getNotesFolder();
-      if (folder) {
-        await invoke("copy_to_clipboard", { text: `${folder}/${note.id}.md` });
-      }
+      const sep = note.folderPath.includes("\\") ? "\\" : "/";
+      const rel = note.relPath.replace(/\//g, sep);
+      await invoke("copy_to_clipboard", {
+        text: `${note.folderPath}${sep}${rel}.md`,
+      });
     } catch (error) {
       console.error("Failed to copy filepath:", error);
     }
-  }, [note.id]);
+  }, [note.folderPath, note.relPath]);
 
   return (
     <ContextMenu.Root>
@@ -160,12 +195,14 @@ const FileItem = memo(function FileItem({
               ? "opacity-40"
               : isOver
                 ? "bg-accent/10 ring-1 ring-accent"
-                : isSelected &&
-                    (!focusedItemKey || focusedItemKey === `note:${note.id}`)
-                  ? "bg-bg-muted group-focus/notelist:ring-1 group-focus/notelist:ring-text-muted"
-                  : isMultiSelected
-                    ? "bg-bg-muted"
-                    : "hover:bg-bg-muted"
+                : isMultiSelected && multiSelectedKeys.size > 1
+                  ? "bg-accent/15 ring-1 ring-accent/40"
+                  : isSelected &&
+                      (!focusedItemKey || focusedItemKey === `note:${note.id}`)
+                    ? "bg-bg-muted group-focus/notelist:ring-1 group-focus/notelist:ring-text-muted"
+                    : isMultiSelected
+                      ? "bg-bg-muted"
+                      : "hover:bg-bg-muted"
           }`}
           style={{ paddingLeft: `${depth * 12 + 8}px`, paddingRight: "8px" }}
           onClick={handleClick}
@@ -183,7 +220,19 @@ const FileItem = memo(function FileItem({
         </div>
       </ContextMenu.Trigger>
       <ContextMenu.Portal>
-        <ContextMenu.Content className="min-w-44 bg-bg border border-border rounded-md shadow-lg py-1 z-50">
+        <ContextMenu.Content className="min-w-48 bg-bg border border-border rounded-md shadow-lg py-1 z-50">
+          {projects.length > 0 && (
+            <>
+              <AssignProjectSubmenu
+                label={assignLabel}
+                projects={projects}
+                currentProjectId={currentProjectId}
+                currentGroupId={currentGroupId}
+                onAssign={(pid, gid) => void onAssignSelection(targetKeys, pid, gid)}
+              />
+              <ContextMenu.Separator className={menuSeparatorClass} />
+            </>
+          )}
           <ContextMenu.Item className={menuItemClass} onSelect={handlePin}>
             <PinIcon className="w-4 h-4 stroke-[1.6]" />
             {isPinned ? "Unpin" : "Pin"}
@@ -254,7 +303,8 @@ interface FolderItemProps {
   onToggleCollapse: (path: string) => void;
   selectedNoteId: string | null;
   pinnedIds: Set<string>;
-  multiSelectedNoteIds: Set<string>;
+  multiSelectedKeys: Set<string>;
+  onToggleSelectKey: (key: string) => void;
   onNoteClick: (id: string, event: React.MouseEvent) => void;
   focusedItemKey: string | null;
   onCreateNoteHere: (path: string) => void;
@@ -267,6 +317,13 @@ interface FolderItemProps {
   onDeleteNote: (id: string) => void;
   onMoveNoteToParent: (id: string, targetFolder: string) => void;
   onMoveFolderToParent: (path: string, targetParent: string) => void;
+  projects: Project[];
+  noteProjectMap: Map<string, { projectId: string; groupId: string | null }>;
+  onAssignSelection: (
+    keys: string[],
+    projectId: string | null,
+    groupId: string | null,
+  ) => Promise<void>;
 }
 
 const FolderItemComponent = memo(function FolderItem({
@@ -276,7 +333,8 @@ const FolderItemComponent = memo(function FolderItem({
   onToggleCollapse,
   selectedNoteId,
   pinnedIds,
-  multiSelectedNoteIds,
+  multiSelectedKeys,
+  onToggleSelectKey,
   onNoteClick,
   focusedItemKey,
   onCreateNoteHere,
@@ -289,15 +347,29 @@ const FolderItemComponent = memo(function FolderItem({
   onDeleteNote,
   onMoveNoteToParent,
   onMoveFolderToParent,
+  projects,
+  noteProjectMap,
+  onAssignSelection,
 }: FolderItemProps) {
   const isCollapsed = collapsedFolders.has(folder.path);
   const noteCount = countNotesInFolder(folder);
   const isEmpty = noteCount === 0 && folder.children.length === 0;
-  const isFocused = focusedItemKey === `folder:${folder.path}`;
+  const folderKey = `folder:${folder.path}`;
+  const isFocused = focusedItemKey === folderKey;
+  const isMultiSelected = multiSelectedKeys.has(folderKey);
 
-  const handleClick = useCallback(() => {
-    onToggleCollapse(folder.path);
-  }, [onToggleCollapse, folder.path]);
+  const handleClick = useCallback(
+    (e: React.MouseEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        onToggleSelectKey(folderKey);
+      } else {
+        onToggleCollapse(folder.path);
+      }
+    },
+    [onToggleCollapse, onToggleSelectKey, folder.path, folderKey],
+  );
 
   const {
     attributes,
@@ -305,14 +377,23 @@ const FolderItemComponent = memo(function FolderItem({
     setNodeRef: setDragRef,
     isDragging,
   } = useDraggable({
-    id: `folder:${folder.path}`,
-    data: { type: "folder", path: folder.path },
+    id: folderKey,
+    data: { type: "folder", path: folder.path, key: folderKey },
   });
 
   const { setNodeRef: setDropRef, isOver } = useDroppable({
     id: `drop-folder:${folder.path}`,
     data: { type: "folder", path: folder.path },
   });
+
+  const targetKeys =
+    isMultiSelected && multiSelectedKeys.size > 1
+      ? Array.from(multiSelectedKeys)
+      : [folderKey];
+  const assignLabel =
+    targetKeys.length > 1
+      ? `Asignar ${targetKeys.length} elementos`
+      : "Asociar carpeta a proyecto";
 
   return (
     <ContextMenu.Root>
@@ -328,9 +409,11 @@ const FolderItemComponent = memo(function FolderItem({
             className={`flex items-center gap-1.5 py-1.5 cursor-pointer rounded-md select-none transition-colors ${
               isOver
                 ? "bg-accent/10 ring-1 ring-accent"
-                : isFocused
-                  ? "bg-bg-muted/50 ring-1 ring-text-muted/30"
-                  : "hover:bg-bg-muted"
+                : isMultiSelected
+                  ? "bg-accent/15 ring-1 ring-accent/40"
+                  : isFocused
+                    ? "bg-bg-muted/50 ring-1 ring-text-muted/30"
+                    : "hover:bg-bg-muted"
             }`}
             style={{ paddingLeft: `${depth * 12 + 8}px`, paddingRight: "8px" }}
             onClick={handleClick}
@@ -359,7 +442,8 @@ const FolderItemComponent = memo(function FolderItem({
                   selectedNoteId={selectedNoteId}
                   focusedItemKey={focusedItemKey}
                   pinnedIds={pinnedIds}
-                  multiSelectedNoteIds={multiSelectedNoteIds}
+                  multiSelectedKeys={multiSelectedKeys}
+                  onToggleSelectKey={onToggleSelectKey}
                   onNoteClick={onNoteClick}
                   onCreateNoteHere={onCreateNoteHere}
                   onNewSubfolder={onNewSubfolder}
@@ -371,25 +455,36 @@ const FolderItemComponent = memo(function FolderItem({
                   onDeleteNote={onDeleteNote}
                   onMoveNoteToParent={onMoveNoteToParent}
                   onMoveFolderToParent={onMoveFolderToParent}
+                  projects={projects}
+                  noteProjectMap={noteProjectMap}
+                  onAssignSelection={onAssignSelection}
                 />
               ))}
-              {folder.notes.map((note) => (
-                <FileItem
-                  key={note.id}
-                  note={note}
-                  depth={depth + 1}
-                  isSelected={selectedNoteId === note.id}
-                  isMultiSelected={multiSelectedNoteIds.has(note.id)}
-                  isPinned={pinnedIds.has(note.id)}
-                  onNoteClick={onNoteClick}
-                  onPin={onPinNote}
-                  onUnpin={onUnpinNote}
-                  onDuplicate={onDuplicateNote}
-                  onDelete={onDeleteNote}
-                  onMoveToParent={onMoveNoteToParent}
-                  focusedItemKey={focusedItemKey}
-                />
-              ))}
+              {folder.notes.map((note) => {
+                const projInfo = noteProjectMap.get(note.id);
+                return (
+                  <FileItem
+                    key={note.id}
+                    note={note}
+                    depth={depth + 1}
+                    isSelected={selectedNoteId === note.id}
+                    isMultiSelected={multiSelectedKeys.has(`note:${note.id}`)}
+                    isPinned={pinnedIds.has(note.id)}
+                    onNoteClick={onNoteClick}
+                    onPin={onPinNote}
+                    onUnpin={onUnpinNote}
+                    onDuplicate={onDuplicateNote}
+                    onDelete={onDeleteNote}
+                    onMoveToParent={onMoveNoteToParent}
+                    focusedItemKey={focusedItemKey}
+                    projects={projects}
+                    currentProjectId={projInfo?.projectId ?? null}
+                    currentGroupId={projInfo?.groupId ?? null}
+                    multiSelectedKeys={multiSelectedKeys}
+                    onAssignSelection={onAssignSelection}
+                  />
+                );
+              })}
               {isEmpty && (
                 <div
                   className="text-sm text-text-muted/50 py-1 select-none"
@@ -403,7 +498,17 @@ const FolderItemComponent = memo(function FolderItem({
         </div>
       </ContextMenu.Trigger>
       <ContextMenu.Portal>
-        <ContextMenu.Content className="min-w-44 bg-bg border border-border rounded-md shadow-lg py-1 z-50">
+        <ContextMenu.Content className="min-w-48 bg-bg border border-border rounded-md shadow-lg py-1 z-50">
+          {projects.length > 0 && (
+            <>
+              <AssignProjectSubmenu
+                label={assignLabel}
+                projects={projects}
+                onAssign={(pid, gid) => void onAssignSelection(targetKeys, pid, gid)}
+              />
+              <ContextMenu.Separator className={menuSeparatorClass} />
+            </>
+          )}
           <ContextMenu.Item
             className={menuItemClass}
             onSelect={() => onCreateNoteHere(folder.path)}
@@ -473,25 +578,210 @@ const FolderItemComponent = memo(function FolderItem({
   );
 });
 
+interface LinkedFolderHeaderProps {
+  linkedFolder: LinkedFolder;
+  rootTarget: string;
+  noteCount: number;
+  collapsed: boolean;
+  canUnlink: boolean;
+  projects: Project[];
+  multiSelectedKeys: Set<string>;
+  onToggleSelectKey: (key: string) => void;
+  onToggle: () => void;
+  onCreateNoteHere: (target: string) => void;
+  onNewSubfolder: (parent: string) => void;
+  onUnlink: (folderId: string) => void;
+  onAssignSelection: (
+    keys: string[],
+    projectId: string | null,
+    groupId: string | null,
+  ) => Promise<void>;
+}
+
+function LinkedFolderHeader({
+  linkedFolder,
+  rootTarget,
+  noteCount,
+  collapsed,
+  canUnlink,
+  projects,
+  multiSelectedKeys,
+  onToggleSelectKey,
+  onToggle,
+  onCreateNoteHere,
+  onNewSubfolder,
+  onUnlink,
+  onAssignSelection,
+}: LinkedFolderHeaderProps) {
+  const linkedKey = `linked:${linkedFolder.id}`;
+  const isMultiSelected = multiSelectedKeys.has(linkedKey);
+
+  const {
+    attributes,
+    listeners,
+    setNodeRef: setDragRef,
+    isDragging,
+  } = useDraggable({
+    id: linkedKey,
+    data: {
+      type: "linked",
+      folderId: linkedFolder.id,
+      path: linkedFolder.path,
+      key: linkedKey,
+    },
+  });
+
+  const { setNodeRef: setDropRef, isOver } = useDroppable({
+    id: `drop-linked:${linkedFolder.id}`,
+    data: { type: "folder", path: rootTarget },
+  });
+
+  const targetKeys =
+    isMultiSelected && multiSelectedKeys.size > 1
+      ? Array.from(multiSelectedKeys)
+      : [linkedKey];
+  const assignLabel =
+    targetKeys.length > 1
+      ? `Asignar ${targetKeys.length} elementos`
+      : "Asociar carpeta a proyecto";
+
+  const handleOpenInExplorer = useCallback(() => {
+    invoke("open_in_file_manager", { path: linkedFolder.path }).catch((err) =>
+      toast.error(`No se pudo abrir la carpeta: ${err}`),
+    );
+  }, [linkedFolder.path]);
+
+  const handleClick = (e: React.MouseEvent) => {
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      onToggleSelectKey(linkedKey);
+    } else {
+      onToggle();
+    }
+  };
+
+  return (
+    <ContextMenu.Root>
+      <ContextMenu.Trigger asChild>
+        <div
+          ref={(el) => {
+            setDragRef(el);
+            setDropRef(el);
+          }}
+          {...attributes}
+          {...listeners}
+          onClick={handleClick}
+          title={linkedFolder.path}
+          role="button"
+          tabIndex={-1}
+          className={`flex items-center gap-1.5 py-1.5 px-2 mt-1 first:mt-0 cursor-pointer rounded-md select-none transition-colors ${
+            isDragging
+              ? "opacity-40"
+              : isOver
+                ? "bg-accent/15 ring-1 ring-accent"
+                : isMultiSelected
+                  ? "bg-accent/15 ring-1 ring-accent/40"
+                  : "hover:bg-bg-muted"
+          }`}
+        >
+          {collapsed ? (
+            <ChevronRightIcon className="w-3.5 h-3.5 stroke-[1.6] text-text-muted/60 shrink-0" />
+          ) : (
+            <ChevronDownIcon className="w-3.5 h-3.5 stroke-[1.6] text-text-muted/60 shrink-0" />
+          )}
+          <span className="text-xs font-medium text-text-muted truncate flex-1">
+            {linkedFolder.path}
+          </span>
+          <span className="text-[10px] text-text-muted/70 px-1.5 py-0.5 rounded bg-bg-muted shrink-0">
+            {noteCount}
+          </span>
+        </div>
+      </ContextMenu.Trigger>
+      <ContextMenu.Portal>
+        <ContextMenu.Content className="min-w-48 bg-bg border border-border rounded-md shadow-lg py-1 z-50">
+          {projects.length > 0 && (
+            <>
+              <AssignProjectSubmenu
+                label={assignLabel}
+                projects={projects}
+                onAssign={(pid, gid) => void onAssignSelection(targetKeys, pid, gid)}
+              />
+              <ContextMenu.Separator className={menuSeparatorClass} />
+            </>
+          )}
+          <ContextMenu.Item
+            className={menuItemClass}
+            onSelect={() => onCreateNoteHere(rootTarget)}
+          >
+            <AddNoteIcon className="w-4 h-4 stroke-[1.6]" />
+            Nueva nota aquí
+          </ContextMenu.Item>
+          <ContextMenu.Item
+            className={menuItemClass}
+            onSelect={() => onNewSubfolder(rootTarget)}
+          >
+            <FolderPlusIcon className="w-4 h-4 stroke-[1.6]" />
+            Nueva subcarpeta
+          </ContextMenu.Item>
+          <ContextMenu.Item
+            className={menuItemClass}
+            onSelect={handleOpenInExplorer}
+          >
+            <CopyIcon className="w-4 h-4 stroke-[1.6]" />
+            Abrir en Explorador
+          </ContextMenu.Item>
+          {canUnlink && (
+            <>
+              <ContextMenu.Separator className={menuSeparatorClass} />
+              <ContextMenu.Item
+                className={
+                  menuItemClass +
+                  " text-red-500 hover:text-red-500 focus:text-red-500"
+                }
+                onSelect={() => onUnlink(linkedFolder.id)}
+              >
+                <TrashIcon className="w-4 h-4 stroke-[1.6]" />
+                Desenlazar carpeta
+              </ContextMenu.Item>
+            </>
+          )}
+        </ContextMenu.Content>
+      </ContextMenu.Portal>
+    </ContextMenu.Root>
+  );
+}
+
 interface FolderTreeViewProps {
   pinnedIds: Set<string>;
   settings: Settings | null;
-  multiSelectedNoteIds: Set<string>;
-  setMultiSelectedNoteIds: React.Dispatch<React.SetStateAction<Set<string>>>;
+  multiSelectedKeys: Set<string>;
+  setMultiSelectedKeys: React.Dispatch<React.SetStateAction<Set<string>>>;
   lastClickedNoteId: string | null;
   setLastClickedNoteId: React.Dispatch<React.SetStateAction<string | null>>;
+  onAssignSelection: (
+    keys: string[],
+    projectId: string | null,
+    groupId: string | null,
+  ) => Promise<void>;
 }
 
 export function FolderTreeView({
   pinnedIds,
   settings: _settings,
-  multiSelectedNoteIds,
-  setMultiSelectedNoteIds,
+  multiSelectedKeys,
+  setMultiSelectedKeys,
   lastClickedNoteId,
   setLastClickedNoteId,
+  onAssignSelection,
 }: FolderTreeViewProps) {
   const {
     notes,
+    notesFolder,
+    linkedFolders,
+    projects,
+    sidebarSortBy,
+    sidebarSortDir,
     selectedNoteId,
     selectNote,
     createNoteInFolder,
@@ -504,7 +794,35 @@ export function FolderTreeView({
     deleteNote,
     moveNote,
     moveFolder,
+    unlinkFolder,
   } = useNotes();
+
+  const noteProjectMap = useMemo(() => {
+    const map = new Map<string, { projectId: string; groupId: string | null }>();
+    for (const p of projects) {
+      for (const nid of p.noteIds || []) {
+        map.set(nid, { projectId: p.id, groupId: null });
+      }
+      for (const g of p.groups || []) {
+        for (const nid of g.noteIds || []) {
+          map.set(nid, { projectId: p.id, groupId: g.id });
+        }
+      }
+    }
+    return map;
+  }, [projects]);
+
+  const handleToggleSelectKey = useCallback(
+    (key: string) => {
+      setMultiSelectedKeys((prev) => {
+        const next = new Set(prev);
+        if (next.has(key)) next.delete(key);
+        else next.add(key);
+        return next;
+      });
+    },
+    [setMultiSelectedKeys],
+  );
 
   const [collapsedFolders, setCollapsedFolders] =
     useState<Set<string>>(loadCollapsedFolders);
@@ -534,9 +852,78 @@ export function FolderTreeView({
     saveCollapsedFolders(collapsedFolders);
   }, [collapsedFolders]);
 
+  // Build a separate tree for each linked folder
+  const linkedFolderTrees = useMemo(() => {
+    const foldersList: LinkedFolder[] =
+      linkedFolders.length > 0
+        ? linkedFolders
+        : notesFolder
+          ? [{ id: "__primary__", name: notesFolder.split(/[\\/]/).pop() || "Notes", path: notesFolder }]
+          : [];
+
+    const primaryPathLower = (notesFolder || "").toLowerCase();
+
+    return foldersList.map((lf) => {
+      const isPrimary =
+        lf.id === "__primary__" ||
+        (primaryPathLower !== "" && lf.path.toLowerCase() === primaryPathLower);
+      const prefix = isPrimary ? "" : `${lf.id}::`;
+      const folderNotes = notes.filter((n) =>
+        isPrimary ? !n.id.includes("::") : n.folderId === lf.id,
+      );
+      const folderKnown = knownFolders.filter((kf) =>
+        isPrimary ? !kf.includes("::") : kf.startsWith(prefix),
+      );
+      const subTree = buildFolderTree(
+        folderNotes,
+        pinnedIds,
+        folderKnown,
+        prefix,
+        sidebarSortBy,
+        sidebarSortDir,
+      );
+      return {
+        linkedFolder: lf,
+        isPrimary,
+        rootTarget: prefix,
+        noteCount: folderNotes.length,
+        tree: subTree,
+      };
+    });
+  }, [
+    linkedFolders,
+    notesFolder,
+    notes,
+    pinnedIds,
+    knownFolders,
+    sidebarSortBy,
+    sidebarSortDir,
+  ]);
+
+  // Combined tree for keyboard navigation
   const tree = useMemo(
-    () => buildFolderTree(notes, pinnedIds, knownFolders),
-    [notes, pinnedIds, knownFolders],
+    () =>
+      buildFolderTree(
+        notes,
+        pinnedIds,
+        knownFolders,
+        "",
+        sidebarSortBy,
+        sidebarSortDir,
+      ),
+    [notes, pinnedIds, knownFolders, sidebarSortBy, sidebarSortDir],
+  );
+
+  const handleUnlinkFolder = useCallback(
+    async (folderId: string) => {
+      try {
+        await unlinkFolder(folderId);
+        toast.success("Carpeta desenlazada");
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "No se pudo desenlazar");
+      }
+    },
+    [unlinkFolder],
   );
 
   const handleToggleCollapse = useCallback((path: string) => {
@@ -682,13 +1069,13 @@ export function FolderTreeView({
     (noteId: string, event: React.MouseEvent) => {
       const isMeta = event.metaKey || event.ctrlKey;
       const isShift = event.shiftKey;
+      const key = `note:${noteId}`;
 
       if (isShift) {
         // Range select from anchor to target
         const anchor = lastClickedNoteId ?? selectedNoteId;
         if (anchor) {
           let anchorIdx = visibleNoteIds.indexOf(anchor);
-          // Fallback to selectedNoteId if anchor is no longer visible
           if (anchorIdx === -1 && selectedNoteId) {
             anchorIdx = visibleNoteIds.indexOf(selectedNoteId);
           }
@@ -696,33 +1083,29 @@ export function FolderTreeView({
           if (anchorIdx !== -1 && targetIdx !== -1) {
             const start = Math.min(anchorIdx, targetIdx);
             const end = Math.max(anchorIdx, targetIdx);
-            const range = new Set(visibleNoteIds.slice(start, end + 1));
-            // Ensure the active note is part of the selection
-            if (selectedNoteId) range.add(selectedNoteId);
-            setMultiSelectedNoteIds(range);
+            const range = new Set(
+              visibleNoteIds.slice(start, end + 1).map((id) => `note:${id}`),
+            );
+            if (selectedNoteId) range.add(`note:${selectedNoteId}`);
+            setMultiSelectedKeys(range);
           }
         }
-        // Don't change editor note on Shift+Click
       } else if (isMeta) {
-        // Toggle individual note in selection
-        setMultiSelectedNoteIds((prev) => {
+        setMultiSelectedKeys((prev) => {
           const next = new Set(prev);
-          // Ensure the active note joins the selection
-          if (selectedNoteId && !next.has(selectedNoteId)) {
-            next.add(selectedNoteId);
+          if (selectedNoteId && next.size === 0) {
+            next.add(`note:${selectedNoteId}`);
           }
-          if (next.has(noteId)) {
-            next.delete(noteId);
+          if (next.has(key)) {
+            next.delete(key);
           } else {
-            next.add(noteId);
+            next.add(key);
           }
           return next;
         });
         setLastClickedNoteId(noteId);
-        // Don't change editor note on Cmd+Click
       } else {
-        // Plain click: reset selection, open in editor
-        setMultiSelectedNoteIds(new Set([noteId]));
+        setMultiSelectedKeys(new Set([key]));
         setLastClickedNoteId(noteId);
         selectNote(noteId);
       }
@@ -731,7 +1114,7 @@ export function FolderTreeView({
       lastClickedNoteId,
       visibleNoteIds,
       selectedNoteId,
-      setMultiSelectedNoteIds,
+      setMultiSelectedKeys,
       setLastClickedNoteId,
       selectNote,
     ],
@@ -762,12 +1145,10 @@ export function FolderTreeView({
       }
 
       if (e.key === "Escape") {
-        if (multiSelectedNoteIds.size > 1) {
-          // First Escape: clear multi-selection and reset range anchor
-          setMultiSelectedNoteIds(new Set());
+        if (multiSelectedKeys.size > 1) {
+          setMultiSelectedKeys(new Set());
           setLastClickedNoteId(null);
         } else {
-          // Second Escape: blur and let App.tsx handle
           containerRef.current?.blur();
         }
         return;
@@ -812,8 +1193,8 @@ export function FolderTreeView({
       focusedItemKey,
       selectNote,
       handleToggleCollapse,
-      multiSelectedNoteIds,
-      setMultiSelectedNoteIds,
+      multiSelectedKeys,
+      setMultiSelectedKeys,
       setLastClickedNoteId,
     ],
   );
@@ -836,15 +1217,8 @@ export function FolderTreeView({
     return () => window.removeEventListener("focus-note-list", handleFocus);
   }, [focusedItemKey, visibleItems, selectedNoteId]);
 
-  // Separate pinned and unpinned root notes
-  const pinnedRootNotes = useMemo(
-    () => tree.rootNotes.filter((n) => pinnedIds.has(n.id)),
-    [tree.rootNotes, pinnedIds],
-  );
-  const unpinnedRootNotes = useMemo(
-    () => tree.rootNotes.filter((n) => !pinnedIds.has(n.id)),
-    [tree.rootNotes, pinnedIds],
-  );
+  // Always show root linked folder headers with full path
+  const showRootHeaders = linkedFolderTrees.length > 0;
 
   return (
     <>
@@ -856,67 +1230,124 @@ export function FolderTreeView({
         className="group/notelist flex flex-col gap-0.5 p-1.5 outline-none"
         onKeyDown={handleKeyDown}
       >
-        {/* Pinned root notes */}
-        {pinnedRootNotes.map((note) => (
-          <FileItem
-            key={note.id}
-            note={note}
-            depth={0}
-            isSelected={selectedNoteId === note.id}
-            isMultiSelected={multiSelectedNoteIds.has(note.id)}
-            isPinned={true}
-            onNoteClick={handleNoteClick}
-            onPin={pinNote}
-            onUnpin={unpinNote}
-            onDuplicate={duplicateNote}
-            onDelete={openDeleteNoteDialog}
-            focusedItemKey={focusedItemKey}
-          />
-        ))}
+        {linkedFolderTrees.map(({ linkedFolder, rootTarget, noteCount, tree: subTree }) => {
+          const sectionKey = `__root__:${linkedFolder.id}`;
+          const isSectionCollapsed = collapsedFolders.has(sectionKey);
+          const pinnedRoot = subTree.rootNotes.filter((n) => pinnedIds.has(n.id));
+          const unpinnedRoot = subTree.rootNotes.filter((n) => !pinnedIds.has(n.id));
+          const baseDepth = showRootHeaders ? 1 : 0;
 
-        {/* Folders */}
-        {tree.folders.map((folder) => (
-          <FolderItemComponent
-            key={folder.path}
-            folder={folder}
-            depth={0}
-            collapsedFolders={collapsedFolders}
-            onToggleCollapse={handleToggleCollapse}
-            selectedNoteId={selectedNoteId}
-            focusedItemKey={focusedItemKey}
-            pinnedIds={pinnedIds}
-            multiSelectedNoteIds={multiSelectedNoteIds}
-            onNoteClick={handleNoteClick}
-            onCreateNoteHere={createNoteInFolder}
-            onNewSubfolder={handleNewSubfolder}
-            onRenameFolder={handleRenameFolder}
-            onDeleteFolder={handleDeleteFolder}
-            onPinNote={pinNote}
-            onUnpinNote={unpinNote}
-            onDuplicateNote={duplicateNote}
-            onDeleteNote={openDeleteNoteDialog}
-            onMoveNoteToParent={moveNote}
-            onMoveFolderToParent={moveFolder}
-          />
-        ))}
+          return (
+            <div key={linkedFolder.id} className="flex flex-col gap-0.5">
+              {showRootHeaders && (
+                <LinkedFolderHeader
+                  linkedFolder={linkedFolder}
+                  rootTarget={rootTarget}
+                  noteCount={noteCount}
+                  collapsed={isSectionCollapsed}
+                  canUnlink={linkedFolderTrees.length > 1}
+                  projects={projects}
+                  multiSelectedKeys={multiSelectedKeys}
+                  onToggleSelectKey={handleToggleSelectKey}
+                  onToggle={() => handleToggleCollapse(sectionKey)}
+                  onCreateNoteHere={createNoteInFolder}
+                  onNewSubfolder={handleNewSubfolder}
+                  onUnlink={handleUnlinkFolder}
+                  onAssignSelection={onAssignSelection}
+                />
+              )}
 
-        {/* Unpinned root notes */}
-        {unpinnedRootNotes.map((note) => (
-          <FileItem
-            key={note.id}
-            note={note}
-            depth={0}
-            isSelected={selectedNoteId === note.id}
-            isMultiSelected={multiSelectedNoteIds.has(note.id)}
-            isPinned={false}
-            onNoteClick={handleNoteClick}
-            onPin={pinNote}
-            onUnpin={unpinNote}
-            onDuplicate={duplicateNote}
-            onDelete={openDeleteNoteDialog}
-            focusedItemKey={focusedItemKey}
-          />
-        ))}
+              {(!showRootHeaders || !isSectionCollapsed) && (
+                <>
+                  {pinnedRoot.map((note) => {
+                    const projInfo = noteProjectMap.get(note.id);
+                    return (
+                      <FileItem
+                        key={note.id}
+                        note={note}
+                        depth={baseDepth}
+                        isSelected={selectedNoteId === note.id}
+                        isMultiSelected={multiSelectedKeys.has(`note:${note.id}`)}
+                        isPinned={true}
+                        onNoteClick={handleNoteClick}
+                        onPin={pinNote}
+                        onUnpin={unpinNote}
+                        onDuplicate={duplicateNote}
+                        onDelete={openDeleteNoteDialog}
+                        focusedItemKey={focusedItemKey}
+                        projects={projects}
+                        currentProjectId={projInfo?.projectId ?? null}
+                        currentGroupId={projInfo?.groupId ?? null}
+                        multiSelectedKeys={multiSelectedKeys}
+                        onAssignSelection={onAssignSelection}
+                      />
+                    );
+                  })}
+
+                  {subTree.folders.map((folder) => (
+                    <FolderItemComponent
+                      key={folder.path}
+                      folder={folder}
+                      depth={baseDepth}
+                      collapsedFolders={collapsedFolders}
+                      onToggleCollapse={handleToggleCollapse}
+                      selectedNoteId={selectedNoteId}
+                      focusedItemKey={focusedItemKey}
+                      pinnedIds={pinnedIds}
+                      multiSelectedKeys={multiSelectedKeys}
+                      onToggleSelectKey={handleToggleSelectKey}
+                      onNoteClick={handleNoteClick}
+                      onCreateNoteHere={createNoteInFolder}
+                      onNewSubfolder={handleNewSubfolder}
+                      onRenameFolder={handleRenameFolder}
+                      onDeleteFolder={handleDeleteFolder}
+                      onPinNote={pinNote}
+                      onUnpinNote={unpinNote}
+                      onDuplicateNote={duplicateNote}
+                      onDeleteNote={openDeleteNoteDialog}
+                      onMoveNoteToParent={moveNote}
+                      onMoveFolderToParent={moveFolder}
+                      projects={projects}
+                      noteProjectMap={noteProjectMap}
+                      onAssignSelection={onAssignSelection}
+                    />
+                  ))}
+
+                  {unpinnedRoot.map((note) => {
+                    const projInfo = noteProjectMap.get(note.id);
+                    return (
+                      <FileItem
+                        key={note.id}
+                        note={note}
+                        depth={baseDepth}
+                        isSelected={selectedNoteId === note.id}
+                        isMultiSelected={multiSelectedKeys.has(`note:${note.id}`)}
+                        isPinned={false}
+                        onNoteClick={handleNoteClick}
+                        onPin={pinNote}
+                        onUnpin={unpinNote}
+                        onDuplicate={duplicateNote}
+                        onDelete={openDeleteNoteDialog}
+                        focusedItemKey={focusedItemKey}
+                        projects={projects}
+                        currentProjectId={projInfo?.projectId ?? null}
+                        currentGroupId={projInfo?.groupId ?? null}
+                        multiSelectedKeys={multiSelectedKeys}
+                        onAssignSelection={onAssignSelection}
+                      />
+                    );
+                  })}
+
+                  {showRootHeaders && noteCount === 0 && subTree.folders.length === 0 && (
+                    <div className="text-xs text-text-muted/50 py-1 pl-6 select-none">
+                      Carpeta vacía
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          );
+        })}
       </div>
 
       {/* Delete folder confirmation dialog */}

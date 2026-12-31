@@ -1,12 +1,12 @@
 [package]
-name = "Scratch"
+name = "Gatuto"
 version = "1.0.0"
 description = "An offline markdown-based notes app"
 authors = ["erictli"]
 edition = "2021"
 
 [lib]
-name = "scratch_lib"
+name = "gatuto_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

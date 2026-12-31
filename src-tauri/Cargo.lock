@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "Scratch"
+name = "Gatuto"
 version = "1.0.0"
 dependencies = [
  "anyhow",

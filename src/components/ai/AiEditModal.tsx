@@ -217,7 +217,7 @@ export function AiEditModal({
                   >
                     {providerName}
                   </a>{" "}
-                  to install it, then restart Scratch.
+                  to install it, then restart Gatuto.
                 </div>
               </div>
               <div className="w-full flex justify-between">
