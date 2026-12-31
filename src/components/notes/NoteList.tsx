@@ -14,8 +14,10 @@ import {
   AlertDialogTitle,
 } from "../ui";
 import { cleanTitle } from "../../lib/utils";
+import { compareNotes } from "../../lib/folderTree";
 import * as notesService from "../../services/notes";
 import { FolderTreeView } from "./FolderTreeView";
+import { ProjectsView } from "./ProjectsView";
 import {
   PinIcon,
   CopyIcon,
@@ -227,20 +229,30 @@ const NoteItemWithMenu = memo(function NoteItemWithMenu({
 });
 
 interface NoteListProps {
-  multiSelectedNoteIds: Set<string>;
-  setMultiSelectedNoteIds: React.Dispatch<React.SetStateAction<Set<string>>>;
+  multiSelectedKeys: Set<string>;
+  setMultiSelectedKeys: React.Dispatch<React.SetStateAction<Set<string>>>;
   lastClickedNoteId: string | null;
   setLastClickedNoteId: React.Dispatch<React.SetStateAction<string | null>>;
+  onAssignSelection: (
+    keys: string[],
+    projectId: string | null,
+    groupId: string | null,
+  ) => Promise<void>;
 }
 
 export function NoteList({
-  multiSelectedNoteIds,
-  setMultiSelectedNoteIds,
+  multiSelectedKeys,
+  setMultiSelectedKeys,
   lastClickedNoteId,
   setLastClickedNoteId,
+  onAssignSelection,
 }: NoteListProps) {
   const {
     notes,
+    linkedFolders,
+    sidebarGroupBy,
+    sidebarSortBy,
+    sidebarSortDir,
     selectedNoteId,
     selectNote,
     deleteNote,
@@ -304,8 +316,10 @@ export function NoteList({
         modified: r.modified,
       }));
     }
-    return notes;
-  }, [searchQuery, searchResults, notes]);
+    return [...notes].sort((a, b) =>
+      compareNotes(a, b, pinnedIds, sidebarSortBy, sidebarSortDir),
+    );
+  }, [searchQuery, searchResults, notes, pinnedIds, sidebarSortBy, sidebarSortDir]);
 
   // Listen for focus request from editor (when Escape is pressed)
   useEffect(() => {
@@ -330,7 +344,7 @@ export function NoteList({
       window.removeEventListener("request-delete-note", handleRequestDelete);
   }, [openDeleteDialogForNote]);
 
-  const foldersEnabled = settings?.foldersEnabled === true;
+  const foldersEnabled = settings?.foldersEnabled === true || linkedFolders.length > 1;
   const isSearching = searchQuery.trim().length > 0;
 
   if (isLoading && notes.length === 0) {
@@ -349,7 +363,7 @@ export function NoteList({
     );
   }
 
-  if (displayItems.length === 0) {
+  if (displayItems.length === 0 && sidebarGroupBy === "folders") {
     return (
       <div className="p-4 text-center text-sm text-text-muted select-none">
         No notes yet
@@ -357,18 +371,36 @@ export function NoteList({
     );
   }
 
-  // Show folder tree view when folders enabled and not searching
-  if (foldersEnabled && !isSearching) {
+  // Grouped views (Folders, Projects, or Both) when not searching
+  if (!isSearching && (sidebarGroupBy === "projects" || sidebarGroupBy === "both" || foldersEnabled)) {
     return (
       <>
-        <FolderTreeView
-          pinnedIds={pinnedIds}
-          settings={settings}
-          multiSelectedNoteIds={multiSelectedNoteIds}
-          setMultiSelectedNoteIds={setMultiSelectedNoteIds}
-          lastClickedNoteId={lastClickedNoteId}
-          setLastClickedNoteId={setLastClickedNoteId}
-        />
+        {(sidebarGroupBy === "projects" || sidebarGroupBy === "both") && (
+          <ProjectsView
+            pinnedIds={pinnedIds}
+            onDeleteNote={openDeleteDialogForNote}
+            hideUnassigned={sidebarGroupBy === "both"}
+            multiSelectedKeys={multiSelectedKeys}
+            setMultiSelectedKeys={setMultiSelectedKeys}
+            onAssignSelection={onAssignSelection}
+          />
+        )}
+
+        {sidebarGroupBy === "both" && (
+          <div className="mx-3 my-1 border-t border-border" />
+        )}
+
+        {(sidebarGroupBy === "folders" || sidebarGroupBy === "both") && (
+          <FolderTreeView
+            pinnedIds={pinnedIds}
+            settings={settings}
+            multiSelectedKeys={multiSelectedKeys}
+            setMultiSelectedKeys={setMultiSelectedKeys}
+            lastClickedNoteId={lastClickedNoteId}
+            setLastClickedNoteId={setLastClickedNoteId}
+            onAssignSelection={onAssignSelection}
+          />
+        )}
 
         {/* Delete confirmation dialog */}
         <AlertDialog

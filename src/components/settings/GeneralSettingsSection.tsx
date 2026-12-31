@@ -45,7 +45,13 @@ function getRemoteWebUrl(url: string | null): string | null {
 }
 
 export function GeneralSettingsSection() {
-  const { notesFolder, setNotesFolder } = useNotes();
+  const {
+    notesFolder,
+    linkedFolders,
+    setNotesFolder,
+    linkFolder,
+    unlinkFolder,
+  } = useNotes();
   const { reloadSettings } = useTheme();
   const {
     status,
@@ -138,13 +144,40 @@ export function GeneralSettingsSection() {
     }
   };
 
-  const handleOpenFolder = async () => {
-    if (!notesFolder) return;
+  const handleOpenFolder = async (path?: string) => {
+    const target = path || notesFolder;
+    if (!target) return;
     try {
-      await invoke("open_in_file_manager", { path: notesFolder });
+      await invoke("open_in_file_manager", { path: target });
     } catch (err) {
       console.error("Failed to open folder:", err);
       toast.error("Failed to open folder");
+    }
+  };
+
+  const handleAddLinkedFolder = async () => {
+    try {
+      const selected = await invoke<string | null>("open_folder_dialog", {
+        defaultPath: notesFolder || null,
+      });
+      if (selected) {
+        const linked = await linkFolder(selected);
+        if (linked) {
+          toast.success(`Folder linked: ${linked.path}`);
+        }
+      }
+    } catch (err) {
+      console.error("Failed to link folder:", err);
+      toast.error("Failed to link folder");
+    }
+  };
+
+  const handleUnlinkFolder = async (folderId: string) => {
+    try {
+      await unlinkFolder(folderId);
+      toast.success("Folder unlinked");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to unlink folder");
     }
   };
 
@@ -155,18 +188,6 @@ export function GeneralSettingsSection() {
       console.error("Failed to open URL:", err);
       toast.error(err instanceof Error ? err.message : "Failed to open URL");
     }
-  };
-
-  // Format path for display - truncate middle if too long
-  const formatPath = (path: string | null): string => {
-    if (!path) return "Not set";
-    const maxLength = 50;
-    if (path.length <= maxLength) return path;
-
-    // Show start and end of path
-    const start = path.slice(0, 20);
-    const end = path.slice(-25);
-    return `${start}...${end}`;
   };
 
   const handleAddRemote = async () => {
@@ -248,39 +269,82 @@ export function GeneralSettingsSection() {
       <section className="pb-2">
         <h2 className="text-xl font-medium mb-0.5">Folder Location</h2>
         <p className="text-sm text-text-muted mb-4">
-          Your notes are stored as markdown files in this folder
+          Your notes are stored as markdown files in these linked folders
         </p>
-        <div className="flex items-center gap-2.5 p-2.5 rounded-[10px] border border-border mb-2.5">
-          <div className="p-2 rounded-md bg-bg-muted">
-            <FolderIcon className="w-4.5 h-4.5 stroke-[1.5] text-text-muted" />
-          </div>
-          <p
-            className="text-sm text-text-muted truncate"
-            title={notesFolder || undefined}
-          >
-            {formatPath(notesFolder)}
-          </p>
+        <div className="space-y-2 mb-3">
+          {(linkedFolders.length > 0
+            ? linkedFolders
+            : notesFolder
+              ? [{ id: "__primary__", name: notesFolder, path: notesFolder }]
+              : []
+          ).map((lf, idx) => {
+            const isPrimary =
+              lf.id === "__primary__" ||
+              (notesFolder != null &&
+                lf.path.toLowerCase() === notesFolder.toLowerCase()) ||
+              idx === 0;
+            return (
+              <div
+                key={lf.id}
+                className="flex items-center gap-2.5 p-2.5 rounded-[10px] border border-border"
+              >
+                <div className="p-2 rounded-md bg-bg-muted shrink-0">
+                  <FolderIcon className="w-4.5 h-4.5 stroke-[1.5] text-text-muted" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p
+                    className="text-sm text-text-muted truncate"
+                    title={lf.path}
+                  >
+                    {lf.path}
+                  </p>
+                </div>
+                {isPrimary && (
+                  <span className="text-[11px] text-text-muted bg-bg-muted px-2 py-0.5 rounded shrink-0">
+                    Primary
+                  </span>
+                )}
+                <Button
+                  onClick={() => handleOpenFolder(lf.path)}
+                  variant="ghost"
+                  size="xs"
+                  className="text-text-muted hover:text-text shrink-0"
+                >
+                  Open
+                </Button>
+                {linkedFolders.length > 1 && (
+                  <Button
+                    onClick={() => handleUnlinkFolder(lf.id)}
+                    variant="ghost"
+                    size="xs"
+                    className="text-red-500 hover:text-red-600 shrink-0"
+                    title="Unlink folder (files on disk are not deleted)"
+                  >
+                    <XIcon className="w-3.5 h-3.5 stroke-[1.7]" />
+                  </Button>
+                )}
+              </div>
+            );
+          })}
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1.5">
           <Button
-            onClick={handleChangeFolder}
+            onClick={handleAddLinkedFolder}
             variant="outline"
             size="md"
             className="gap-1.25"
           >
             <FoldersIcon className="w-4.5 h-4.5 stroke-[1.5]" />
-            Change Folder
+            Add Folder
           </Button>
-          {notesFolder && (
-            <Button
-              onClick={handleOpenFolder}
-              variant="ghost"
-              size="md"
-              className="gap-1.25 text-text"
-            >
-              Open Folder
-            </Button>
-          )}
+          <Button
+            onClick={handleChangeFolder}
+            variant="ghost"
+            size="md"
+            className="gap-1.25 text-text"
+          >
+            Change Primary Folder
+          </Button>
         </div>
       </section>
 

@@ -134,6 +134,26 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
     },
   },
   {
+    title: "Draw.io Diagram",
+    description: "Interactive diagram editor (Draw.io)",
+    icon: <WorkflowIcon />,
+    aliases: ["drawio", "diagrams", "flowchart", "uml", "architecture"],
+    command: (editor) => {
+      editor.chain().focus().run();
+      window.dispatchEvent(new CustomEvent("slash-command-drawio"));
+    },
+  },
+  {
+    title: "Excalidraw Diagram",
+    description: "Offline whiteboard & sketch editor",
+    icon: <WorkflowIcon />,
+    aliases: ["excalidraw", "sketch", "whiteboard", "pizarra"],
+    command: (editor) => {
+      editor.chain().focus().run();
+      window.dispatchEvent(new CustomEvent("slash-command-excalidraw"));
+    },
+  },
+  {
     title: "Block Math",
     description: "Display math block",
     icon: <BlockMathIcon />,

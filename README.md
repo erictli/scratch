@@ -1,12 +1,14 @@
-# Scratch
+# Gatuto
 
-<img src="docs/app-icon.png" alt="Scratch" width="128" height="128" style="border-radius: 22px; margin-bottom: 8px;">
+> Fork of [erictli/scratch](https://github.com/erictli/scratch) with faster startup (background incremental search indexing & lazy chunks), multiple linked folders, Projects & note groups, embedded Draw.io & offline Excalidraw diagram editors, and improved list editing.
+
+<img src="docs/app-icon.png" alt="Gatuto" width="128" height="128" style="border-radius: 22px; margin-bottom: 8px;">
 
 A minimalist, offline-first markdown note-taking app for macOS, Windows, and Linux.
 
 ![macOS](https://img.shields.io/badge/platform-macOS-lightgrey) ![Windows](https://img.shields.io/badge/platform-Windows-blue) ![Linux](https://img.shields.io/badge/platform-Linux-orange)
 
-[Website](https://www.ericli.io/scratch) · [Releases](https://github.com/erictli/scratch/releases)
+[Releases](https://github.com/aonath/Gatuto/releases) · [Upstream Scratch](https://github.com/erictli/scratch)
 
 ## Features
 

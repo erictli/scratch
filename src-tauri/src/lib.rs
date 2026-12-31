@@ -25,6 +25,15 @@ pub struct NoteMetadata {
     pub title: String,
     pub preview: String,
     pub modified: i64,
+    pub created: i64,
+    #[serde(rename = "folderId")]
+    pub folder_id: String,
+    #[serde(rename = "folderName")]
+    pub folder_name: String,
+    #[serde(rename = "folderPath")]
+    pub folder_path: String,
+    #[serde(rename = "relPath")]
+    pub rel_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,10 +105,54 @@ pub enum TextDirection {
     Rtl,
 }
 
-// App config (stored in app data directory - just the notes folder path)
+// A linked source folder tracked by Scratch
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedFolder {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+}
+
+// A group of notes inside a project
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub note_ids: Vec<String>,
+}
+
+// A user-created project for organizing notes across any linked folders
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub color: Option<String>,
+    #[serde(default)]
+    pub note_ids: Vec<String>,
+    #[serde(default)]
+    pub groups: Vec<ProjectGroup>,
+    #[serde(default)]
+    pub linked_folder_ids: Vec<String>,
+}
+
+// App config (stored in app data directory)
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppConfig {
     pub notes_folder: Option<String>,
+    #[serde(default)]
+    pub linked_folders: Vec<LinkedFolder>,
+    #[serde(default)]
+    pub projects: Vec<Project>,
+    #[serde(default)]
+    pub sidebar_group_by: Option<String>,
+    #[serde(default)]
+    pub sidebar_sort_by: Option<String>,
+    #[serde(default)]
+    pub sidebar_sort_dir: Option<String>,
 }
 
 // Per-folder settings (stored in .scratch/settings.json within notes folder)
@@ -185,17 +238,17 @@ impl SearchIndex {
         let modified_field = schema_builder.add_i64_field("modified", INDEXED | STORED);
         let schema = schema_builder.build();
 
-        // Create or open index
+        // Open existing index if present, otherwise create a new one
         std::fs::create_dir_all(index_path)?;
-        let index = Index::create_in_dir(index_path, schema.clone())
-            .or_else(|_| Index::open_in_dir(index_path))?;
+        let index = Index::open_in_dir(index_path)
+            .or_else(|_| Index::create_in_dir(index_path, schema.clone()))?;
 
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::OnCommitWithDelay)
             .try_into()?;
 
-        let writer = index.writer(50_000_000)?; // 50MB buffer
+        let writer = index.writer(15_000_000)?; // 15MB buffer (Tantivy minimum)
 
         Ok(Self {
             index,
@@ -288,12 +341,19 @@ impl SearchIndex {
         Ok(results)
     }
 
-    fn rebuild_index(&self, notes_folder: &PathBuf, ignored_dirs: &[String]) -> Result<()> {
+    fn rebuild_index(
+        &self,
+        folders: &[(String, PathBuf, bool)],
+        ignored_dirs: &[String],
+    ) -> Result<()> {
         let mut writer = self.writer.lock().expect("search writer mutex");
         writer.delete_all_documents()?;
 
-        if notes_folder.exists() {
-            use walkdir::WalkDir;
+        use walkdir::WalkDir;
+        for (folder_id, notes_folder, is_primary) in folders {
+            if !notes_folder.exists() {
+                continue;
+            }
             for entry in WalkDir::new(notes_folder)
                 .max_depth(10)
                 .into_iter()
@@ -304,7 +364,8 @@ impl SearchIndex {
                 if !file_path.is_file() {
                     continue;
                 }
-                if let Some(id) = id_from_abs_path(notes_folder, file_path, ignored_dirs) {
+                if let Some(rel_id) = id_from_abs_path(notes_folder, file_path, ignored_dirs) {
+                    let id = make_note_id(folder_id, *is_primary, &rel_id);
                     if let Ok(content) = std::fs::read_to_string(file_path) {
                         let modified = entry
                             .metadata()
@@ -330,6 +391,145 @@ impl SearchIndex {
         writer.commit()?;
         Ok(())
     }
+
+    /// Incrementally sync the Tantivy index with files across all linked folders.
+    /// Only reads and re-indexes files whose modification time changed or that are new,
+    /// and deletes entries for removed files. Skips `commit()` if nothing changed.
+    fn sync_index(
+        &self,
+        folders: &[(String, PathBuf, bool)],
+        ignored_dirs: &[String],
+    ) -> Result<()> {
+        let mut indexed: HashMap<String, i64> = HashMap::new();
+        {
+            let searcher = self.reader.searcher();
+            for segment_reader in searcher.segment_readers() {
+                if let Ok(store_reader) = segment_reader.get_store_reader(1) {
+                    for doc_id in segment_reader.doc_ids_alive() {
+                        if let Ok(doc) = store_reader.get::<TantivyDocument>(doc_id) {
+                            if let Some(id) = doc.get_first(self.id_field).and_then(|v| v.as_str())
+                            {
+                                let modified = doc
+                                    .get_first(self.modified_field)
+                                    .and_then(|v| v.as_i64())
+                                    .unwrap_or(0);
+                                indexed.insert(id.to_string(), modified);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut seen: HashSet<String> = HashSet::with_capacity(indexed.len());
+        let mut to_index: Vec<(String, PathBuf, i64, bool)> = Vec::new();
+
+        use walkdir::WalkDir;
+        for (folder_id, notes_folder, is_primary) in folders {
+            if !notes_folder.exists() {
+                continue;
+            }
+            for entry in WalkDir::new(notes_folder)
+                .max_depth(10)
+                .into_iter()
+                .filter_entry(|e| is_visible_notes_entry(e, ignored_dirs))
+                .flatten()
+            {
+                let file_path = entry.path();
+                if !file_path.is_file() {
+                    continue;
+                }
+                if let Some(rel_id) = id_from_abs_path(notes_folder, file_path, ignored_dirs) {
+                    let id = make_note_id(folder_id, *is_primary, &rel_id);
+                    let modified = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+
+                    seen.insert(id.clone());
+                    match indexed.get(&id) {
+                        Some(&indexed_mod) if indexed_mod == modified => {}
+                        Some(_) => to_index.push((id, file_path.to_path_buf(), modified, true)),
+                        None => to_index.push((id, file_path.to_path_buf(), modified, false)),
+                    }
+                }
+            }
+        }
+
+        let to_delete: Vec<String> = indexed
+            .keys()
+            .filter(|id| !seen.contains(*id))
+            .cloned()
+            .collect();
+
+        if to_index.is_empty() && to_delete.is_empty() {
+            return Ok(());
+        }
+
+        let mut writer = self.writer.lock().expect("search writer mutex");
+        for id in to_delete {
+            writer.delete_term(tantivy::Term::from_field_text(self.id_field, &id));
+        }
+        for (id, file_path, modified, existed) in to_index {
+            if existed {
+                writer.delete_term(tantivy::Term::from_field_text(self.id_field, &id));
+            }
+            if let Ok(content) = std::fs::read_to_string(&file_path) {
+                let title = extract_title(&content);
+                writer.add_document(doc!(
+                    self.id_field => id.as_str(),
+                    self.title_field => title,
+                    self.content_field => content.as_str(),
+                    self.modified_field => modified,
+                ))?;
+            }
+        }
+        writer.commit()?;
+        Ok(())
+    }
+}
+
+/// Spawn a background thread to open and sync (or rebuild) the Tantivy search index
+/// without blocking app startup or folder switching.
+fn spawn_search_index_init(
+    app: AppHandle,
+    folders: Vec<(String, PathBuf, bool)>,
+    ignored_dirs: Vec<String>,
+    force_rebuild: bool,
+) {
+    std::thread::spawn(move || {
+        let Ok(index_path) = get_search_index_path(&app) else {
+            return;
+        };
+        let marker_path = index_path.join(".indexed_folders");
+        let marker_value = folders
+            .iter()
+            .map(|(id, p, prim)| format!("{}|{}|{}", id, prim, p.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let same_folders = !force_rebuild
+            && std::fs::read_to_string(&marker_path)
+                .map(|s| s.trim() == marker_value.trim())
+                .unwrap_or(false);
+
+        if let Ok(search_index) = SearchIndex::new(&index_path) {
+            let ok = if same_folders {
+                search_index.sync_index(&folders, &ignored_dirs).is_ok()
+            } else {
+                search_index.rebuild_index(&folders, &ignored_dirs).is_ok()
+            };
+            if ok {
+                let _ = std::fs::write(&marker_path, &marker_value);
+            }
+            if let Some(state) = app.try_state::<AppState>() {
+                let mut index = state.search_index.lock().expect("search index mutex");
+                *index = Some(search_index);
+            }
+        }
+    });
 }
 
 // App state with improved structure
@@ -340,6 +540,7 @@ pub struct AppState {
     pub file_watcher: Mutex<Option<FileWatcherState>>,
     pub search_index: Mutex<Option<SearchIndex>>,
     pub debounce_map: Arc<Mutex<HashMap<PathBuf, Instant>>>,
+    pub pending_note_id: Mutex<Option<String>>,
 }
 
 impl Default for AppState {
@@ -351,6 +552,7 @@ impl Default for AppState {
             file_watcher: Mutex::new(None),
             search_index: Mutex::new(None),
             debounce_map: Arc::new(Mutex::new(HashMap::new())),
+            pending_note_id: Mutex::new(None),
         }
     }
 }
@@ -551,12 +753,14 @@ fn strip_markdown(text: &str) -> String {
     }
 
     // Remove images ![alt](url) - must come before links
-    let img_re = regex::Regex::new(r"!\[([^\]]*)\]\([^)]+\)").unwrap();
-    result = img_re.replace_all(&result, "$1").to_string();
+    static IMG_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"!\[([^\]]*)\]\([^)]+\)").unwrap());
+    result = IMG_RE.replace_all(&result, "$1").to_string();
 
     // Remove links [text](url)
-    let link_re = regex::Regex::new(r"\[([^\]]+)\]\([^)]+\)").unwrap();
-    result = link_re.replace_all(&result, "$1").to_string();
+    static LINK_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\[([^\]]+)\]\([^)]+\)").unwrap());
+    result = LINK_RE.replace_all(&result, "$1").to_string();
 
     // Remove italic (*text* or _text_) - simple approach after bold is removed
     // Match *text* where text doesn't contain *
@@ -593,8 +797,9 @@ fn strip_markdown(text: &str) -> String {
         .replace("- [X] ", "");
 
     // Remove list markers at start (-, *, +, 1.)
-    let list_re = regex::Regex::new(r"^(\s*[-+*]|\s*\d+\.)\s+").unwrap();
-    result = list_re.replace(&result, "").to_string();
+    static LIST_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^(\s*[-+*]|\s*\d+\.)\s+").unwrap());
+    result = LIST_RE.replace(&result, "").to_string();
 
     result.trim().to_string()
 }
@@ -732,7 +937,8 @@ fn get_search_index_path(app: &AppHandle) -> Result<PathBuf> {
     Ok(app_data.join("search_index"))
 }
 
-// Load app config from disk (notes folder path)
+// Load app config from disk (notes folder path, linked folders, projects)
+// Migrates existing config from legacy com.scratch.app on first launch if present.
 fn load_app_config(app: &AppHandle) -> AppConfig {
     let path = match get_app_config_path(app) {
         Ok(p) => p,
@@ -740,13 +946,29 @@ fn load_app_config(app: &AppHandle) -> AppConfig {
     };
 
     if path.exists() {
-        std::fs::read_to_string(&path)
+        return std::fs::read_to_string(&path)
             .ok()
             .and_then(|content| serde_json::from_str(&content).ok())
-            .unwrap_or_default()
-    } else {
-        AppConfig::default()
+            .unwrap_or_default();
     }
+
+    // One-time migration from legacy com.scratch.app/config.json if it exists
+    if let Some(legacy_path) = path
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|roaming| roaming.join("com.scratch.app").join("config.json"))
+    {
+        if legacy_path.exists() {
+            if let Ok(content) = std::fs::read_to_string(&legacy_path) {
+                if let Ok(config) = serde_json::from_str::<AppConfig>(&content) {
+                    let _ = save_app_config(app, &config);
+                    return config;
+                }
+            }
+        }
+    }
+
+    AppConfig::default()
 }
 
 // Save app config to disk
@@ -784,6 +1006,389 @@ fn cleanup_debounce_map(map: &Mutex<HashMap<PathBuf, Instant>>) {
     let mut map = map.lock().expect("debounce map mutex");
     let now = Instant::now();
     map.retain(|_, last| now.duration_since(*last) < Duration::from_secs(5));
+}
+
+/// Split a note or folder ID into `(Option<folder_id>, relative_path)`.
+/// Primary folder items have no `::` prefix; secondary linked folder items use `folder_id::rel_path`.
+fn split_note_id(id: &str) -> (Option<&str>, &str) {
+    if let Some((folder_id, rel)) = id.split_once("::") {
+        (Some(folder_id), rel)
+    } else {
+        (None, id)
+    }
+}
+
+/// Build a full note/folder ID from folder_id, primary flag, and relative path.
+fn make_note_id(folder_id: &str, is_primary: bool, rel_id: &str) -> String {
+    if is_primary {
+        rel_id.to_string()
+    } else if rel_id.is_empty() {
+        format!("{}::", folder_id)
+    } else {
+        format!("{}::{}", folder_id, rel_id)
+    }
+}
+
+/// Generate a stable short ID for a linked folder path.
+fn make_folder_id(path: &Path) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("folder");
+    let slug: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .chars()
+        .take(20)
+        .collect();
+    let slug = if slug.is_empty() {
+        "folder".to_string()
+    } else {
+        slug
+    };
+
+    let mut hasher = DefaultHasher::new();
+    path.to_string_lossy().to_lowercase().hash(&mut hasher);
+    let hash = (hasher.finish() & 0xffff) as u16;
+    format!("{}-{:04x}", slug, hash)
+}
+
+/// Display name for a folder path.
+fn folder_display_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// Compare two paths for equality (case-insensitive on Windows, canonicalized when possible).
+fn paths_match(a: &Path, b: &Path) -> bool {
+    let ca = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
+    let cb = b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
+    #[cfg(target_os = "windows")]
+    {
+        ca.to_string_lossy().eq_ignore_ascii_case(&cb.to_string_lossy())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        ca == cb
+    }
+}
+
+/// Ensure `app_config.linked_folders` is populated and consistent with `app_config.notes_folder`.
+fn ensure_linked_folders(app_config: &mut AppConfig) -> bool {
+    let mut changed = false;
+    if let Some(ref primary) = app_config.notes_folder {
+        let primary_path = PathBuf::from(primary);
+        let exists = app_config
+            .linked_folders
+            .iter()
+            .any(|lf| paths_match(Path::new(&lf.path), &primary_path));
+        if !exists {
+            app_config.linked_folders.insert(
+                0,
+                LinkedFolder {
+                    id: make_folder_id(&primary_path),
+                    name: folder_display_name(&primary_path),
+                    path: primary.clone(),
+                },
+            );
+            changed = true;
+        }
+    } else if let Some(first) = app_config.linked_folders.first() {
+        app_config.notes_folder = Some(first.path.clone());
+        changed = true;
+    }
+    changed
+}
+
+/// Return `(folder_id, PathBuf, is_primary)` tuples for all linked folders.
+fn collect_index_folders(app_config: &AppConfig) -> Vec<(String, PathBuf, bool)> {
+    let primary_path = app_config.notes_folder.as_deref().map(Path::new);
+    if app_config.linked_folders.is_empty() {
+        if let Some(ref p) = app_config.notes_folder {
+            let pb = PathBuf::from(p);
+            return vec![(make_folder_id(&pb), pb, true)];
+        }
+        return vec![];
+    }
+    app_config
+        .linked_folders
+        .iter()
+        .map(|lf| {
+            let pb = PathBuf::from(&lf.path);
+            let is_primary = primary_path
+                .map(|pp| paths_match(&pb, pp))
+                .unwrap_or(false);
+            (lf.id.clone(), pb, is_primary)
+        })
+        .collect()
+}
+
+/// Resolve `(root_path, folder_id, is_primary)` for an optional `folder_id`.
+fn resolve_folder_root(
+    app_config: &AppConfig,
+    folder_id: Option<&str>,
+) -> Result<(PathBuf, String, bool), String> {
+    let primary_path = app_config.notes_folder.as_deref().map(Path::new);
+    if let Some(fid) = folder_id {
+        if let Some(lf) = app_config.linked_folders.iter().find(|f| f.id == fid) {
+            let pb = PathBuf::from(&lf.path);
+            let is_primary = primary_path
+                .map(|pp| paths_match(&pb, pp))
+                .unwrap_or(false);
+            return Ok((pb, lf.id.clone(), is_primary));
+        }
+        return Err(format!("Linked folder not found: {}", fid));
+    }
+
+    let primary = app_config
+        .notes_folder
+        .as_ref()
+        .ok_or("Notes folder not set")?;
+    let pb = PathBuf::from(primary);
+    let fid = app_config
+        .linked_folders
+        .iter()
+        .find(|f| paths_match(Path::new(&f.path), &pb))
+        .map(|f| f.id.clone())
+        .unwrap_or_else(|| make_folder_id(&pb));
+    Ok((pb, fid, true))
+}
+
+/// Resolve a full note ID (`rel` or `folder_id::rel`) into `(root_path, abs_file_path, folder_id, is_primary, rel_id)`.
+fn resolve_note_path(
+    app_config: &AppConfig,
+    id: &str,
+) -> Result<(PathBuf, PathBuf, String, bool, String), String> {
+    let (fid_opt, rel) = split_note_id(id);
+    let (root, fid, is_primary) = resolve_folder_root(app_config, fid_opt)?;
+    let abs = abs_path_from_id(&root, rel)?;
+    Ok((root, abs, fid, is_primary, rel.to_string()))
+}
+
+/// Find the deepest linked folder containing `file_path`.
+fn find_linked_folder_for_path(
+    app_config: &AppConfig,
+    file_path: &Path,
+) -> Option<(LinkedFolder, bool)> {
+    let canonical_file = file_path.canonicalize().ok()?;
+    let primary_path = app_config.notes_folder.as_deref().map(Path::new);
+    let mut best: Option<(LinkedFolder, bool, usize)> = None;
+
+    for lf in &app_config.linked_folders {
+        let lf_path = PathBuf::from(&lf.path);
+        let Ok(canonical_dir) = lf_path.canonicalize() else {
+            continue;
+        };
+        if canonical_file.starts_with(&canonical_dir) {
+            let depth = canonical_dir.components().count();
+            let is_primary = primary_path
+                .map(|pp| paths_match(&lf_path, pp))
+                .unwrap_or(false);
+            if best.as_ref().map(|(_, _, d)| depth > *d).unwrap_or(true) {
+                best = Some((lf.clone(), is_primary, depth));
+            }
+        }
+    }
+
+    best.map(|(lf, is_primary, _)| (lf, is_primary))
+}
+
+/// Update project note IDs when a single note is renamed/moved.
+fn update_projects_note_id(app_config: &mut AppConfig, old_id: &str, new_id: &str) -> bool {
+    let mut changed = false;
+    for proj in &mut app_config.projects {
+        for nid in &mut proj.note_ids {
+            if nid == old_id {
+                *nid = new_id.to_string();
+                changed = true;
+            }
+        }
+        for grp in &mut proj.groups {
+            for nid in &mut grp.note_ids {
+                if nid == old_id {
+                    *nid = new_id.to_string();
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Update project note IDs when a folder prefix changes.
+fn update_projects_prefix(app_config: &mut AppConfig, old_prefix: &str, new_prefix: &str) -> bool {
+    let mut changed = false;
+    for proj in &mut app_config.projects {
+        for nid in &mut proj.note_ids {
+            if nid.starts_with(old_prefix) {
+                *nid = format!("{}{}", new_prefix, &nid[old_prefix.len()..]);
+                changed = true;
+            }
+        }
+        for grp in &mut proj.groups {
+            for nid in &mut grp.note_ids {
+                if nid.starts_with(old_prefix) {
+                    *nid = format!("{}{}", new_prefix, &nid[old_prefix.len()..]);
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Remove a deleted note from all projects and project groups.
+fn remove_note_from_projects(app_config: &mut AppConfig, id: &str) -> bool {
+    let mut changed = false;
+    for proj in &mut app_config.projects {
+        let before = proj.note_ids.len();
+        proj.note_ids.retain(|nid| nid != id);
+        if proj.note_ids.len() != before {
+            changed = true;
+        }
+        for grp in &mut proj.groups {
+            let gbefore = grp.note_ids.len();
+            grp.note_ids.retain(|nid| nid != id);
+            if grp.note_ids.len() != gbefore {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Helper: assign a list of note IDs to a target project (and optional group), or unassign if None.
+fn apply_assign_notes_to_project(
+    app_config: &mut AppConfig,
+    note_ids: &[String],
+    project_id: Option<&str>,
+    group_id: Option<&str>,
+) -> Result<(), String> {
+    if note_ids.is_empty() {
+        return Ok(());
+    }
+    let id_set: HashSet<&str> = note_ids.iter().map(|s| s.as_str()).collect();
+    // Remove these notes from every project and group first
+    for proj in &mut app_config.projects {
+        proj.note_ids.retain(|id| !id_set.contains(id.as_str()));
+        for grp in &mut proj.groups {
+            grp.note_ids.retain(|id| !id_set.contains(id.as_str()));
+        }
+    }
+    if let Some(pid) = project_id {
+        let proj = app_config
+            .projects
+            .iter_mut()
+            .find(|p| p.id == pid)
+            .ok_or("Project not found")?;
+        if let Some(gid) = group_id {
+            let grp = proj
+                .groups
+                .iter_mut()
+                .find(|g| g.id == gid)
+                .ok_or("Project group not found")?;
+            for nid in note_ids {
+                if !grp.note_ids.contains(nid) {
+                    grp.note_ids.push(nid.clone());
+                }
+            }
+        } else {
+            for nid in note_ids {
+                if !proj.note_ids.contains(nid) {
+                    proj.note_ids.push(nid.clone());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Link a folder into `AppConfig` if not already linked, updating asset scope, file watcher,
+/// and triggering background search index sync.
+fn ensure_folder_linked(
+    app: &AppHandle,
+    state: &AppState,
+    folder_path: &Path,
+) -> Result<(LinkedFolder, bool), String> {
+    if !folder_path.is_dir() {
+        return Err(format!("Folder does not exist: {:?}", folder_path));
+    }
+    let normalized = folder_path.to_string_lossy().into_owned();
+
+    let (linked, is_primary, added, index_folders) = {
+        let mut app_config = state.app_config.write().expect("app_config write lock");
+        ensure_linked_folders(&mut app_config);
+
+        if let Some(existing) = app_config
+            .linked_folders
+            .iter()
+            .find(|lf| paths_match(Path::new(&lf.path), folder_path))
+            .cloned()
+        {
+            let is_primary = app_config
+                .notes_folder
+                .as_deref()
+                .map(|p| paths_match(Path::new(p), Path::new(&existing.path)))
+                .unwrap_or(false);
+            let folders = collect_index_folders(&app_config);
+            (existing, is_primary, false, folders)
+        } else {
+            let is_first = app_config.notes_folder.is_none();
+            let lf = LinkedFolder {
+                id: make_folder_id(folder_path),
+                name: folder_display_name(folder_path),
+                path: normalized.clone(),
+            };
+            if is_first {
+                app_config.notes_folder = Some(normalized.clone());
+            }
+            app_config.linked_folders.push(lf.clone());
+            let _ = save_app_config(app, &app_config);
+            let folders = collect_index_folders(&app_config);
+            (lf, is_first, true, folders)
+        }
+    };
+
+    if added {
+        let _ = app.asset_protocol_scope().allow_directory(folder_path, true);
+
+        // Restart file watcher so it watches the newly linked folder too
+        let watch_folders = index_folders.clone();
+        if let Ok(watcher_state) =
+            setup_file_watcher(app.clone(), watch_folders, Arc::clone(&state.debounce_map))
+        {
+            let mut fw = state.file_watcher.lock().expect("file watcher mutex");
+            *fw = Some(watcher_state);
+        }
+
+        // Sync search index in background
+        {
+            let mut index = state.search_index.lock().expect("search index mutex");
+            *index = None;
+        }
+        let ignored_dirs = {
+            let settings = state.settings.read().expect("settings read lock");
+            get_effective_ignored_dirs(&settings)
+        };
+        spawn_search_index_init(app.clone(), index_folders, ignored_dirs, false);
+
+        let _ = app.emit("linked-folders-changed", ());
+    }
+
+    Ok((linked, is_primary))
 }
 
 // Normalize notes folder path from plain paths and legacy file:// URIs.
@@ -833,10 +1438,24 @@ fn initialize_notes_folder(app: &AppHandle, path_buf: &PathBuf, state: &AppState
     let settings = load_settings(&normalized_path);
 
     // Update app config
-    {
+    let index_folders = {
         let mut app_config = state.app_config.write().expect("app_config write lock");
         app_config.notes_folder = Some(normalized_path.clone());
-    }
+        // Replace or prepend primary folder in linked_folders
+        app_config
+            .linked_folders
+            .retain(|lf| !paths_match(Path::new(&lf.path), path_buf));
+        app_config.linked_folders.insert(
+            0,
+            LinkedFolder {
+                id: make_folder_id(path_buf),
+                name: folder_display_name(path_buf),
+                path: normalized_path.clone(),
+            },
+        );
+        save_app_config(app, &app_config).map_err(|e| e.to_string())?;
+        collect_index_folders(&app_config)
+    };
 
     // Update settings in memory
     {
@@ -844,29 +1463,30 @@ fn initialize_notes_folder(app: &AppHandle, path_buf: &PathBuf, state: &AppState
         *current_settings = settings;
     }
 
-    // Save app config to disk
-    {
-        let app_config = state.app_config.read().expect("app_config read lock");
-        save_app_config(app, &app_config).map_err(|e| e.to_string())?;
-    }
-
     // Add notes folder to asset protocol scope so images can be served
     let _ = app.asset_protocol_scope().allow_directory(path_buf, true);
 
-    // Initialize search index
-    if let Ok(index_path) = get_search_index_path(app) {
-        if let Ok(search_index) = SearchIndex::new(&index_path) {
-            let ignored_dirs = {
-                let settings = state.settings.read().expect("settings read lock");
-                get_effective_ignored_dirs(&settings)
-            };
-            let _ = search_index.rebuild_index(path_buf, &ignored_dirs);
-            let mut index = state.search_index.lock().expect("search index mutex");
-            *index = Some(search_index);
-        }
+    // Release any existing index lock and rebuild in the background
+    {
+        let mut index = state.search_index.lock().expect("search index mutex");
+        *index = None;
     }
+    let ignored_dirs = {
+        let settings = state.settings.read().expect("settings read lock");
+        get_effective_ignored_dirs(&settings)
+    };
+    spawn_search_index_init(app.clone(), index_folders, ignored_dirs, true);
 
     Ok(normalized_path)
+}
+
+/// Read only the first `max_bytes` of a file for fast title/preview extraction.
+fn read_file_head(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    file.take(max_bytes as u64).read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 // TAURI COMMANDS
@@ -890,50 +1510,91 @@ fn set_notes_folder(app: AppHandle, path: String, state: State<AppState>) -> Res
 
 #[tauri::command]
 async fn list_notes(state: State<'_, AppState>) -> Result<Vec<NoteMetadata>, String> {
-    let folder = {
+    let folders: Vec<(LinkedFolder, bool)> = {
         let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
+        let primary_path = app_config.notes_folder.as_deref().map(Path::new);
+        if app_config.linked_folders.is_empty() {
+            match app_config.notes_folder.as_ref() {
+                Some(p) => {
+                    let pb = PathBuf::from(p);
+                    vec![(
+                        LinkedFolder {
+                            id: make_folder_id(&pb),
+                            name: folder_display_name(&pb),
+                            path: p.clone(),
+                        },
+                        true,
+                    )]
+                }
+                None => return Err("Notes folder not set".to_string()),
+            }
+        } else {
+            app_config
+                .linked_folders
+                .iter()
+                .map(|lf| {
+                    let is_primary = primary_path
+                        .map(|pp| paths_match(Path::new(&lf.path), pp))
+                        .unwrap_or(false);
+                    (lf.clone(), is_primary)
+                })
+                .collect()
+        }
     };
-
-    let path = PathBuf::from(&folder);
-    if !path.exists() {
-        return Ok(vec![]);
-    }
 
     let ignored_dirs = {
         let settings = state.settings.read().expect("settings read lock");
         get_effective_ignored_dirs(&settings)
     };
 
-    let path_clone = path.clone();
     let discovered = tokio::task::spawn_blocking(move || {
         use walkdir::WalkDir;
-        let mut results: Vec<(String, String, String, i64)> = Vec::new();
-        for entry in WalkDir::new(&path_clone)
-            .max_depth(10)
-            .into_iter()
-            .filter_entry(|e| is_visible_notes_entry(e, &ignored_dirs))
-            .flatten()
-        {
-            let file_path = entry.path();
-            if !file_path.is_file() {
+        let mut results: Vec<NoteMetadata> = Vec::new();
+        for (lf, is_primary) in folders {
+            let folder_path = PathBuf::from(&lf.path);
+            if !folder_path.exists() {
                 continue;
             }
-            if let Some(id) = id_from_abs_path(&path_clone, file_path, &ignored_dirs) {
-                if let Ok(content) = std::fs::read_to_string(file_path) {
-                    let modified = entry
-                        .metadata()
-                        .ok()
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    let title = extract_title(&content);
-                    let preview = generate_preview(&content);
-                    results.push((id, title, preview, modified));
+            for entry in WalkDir::new(&folder_path)
+                .max_depth(10)
+                .into_iter()
+                .filter_entry(|e| is_visible_notes_entry(e, &ignored_dirs))
+                .flatten()
+            {
+                let file_path = entry.path();
+                if !file_path.is_file() {
+                    continue;
+                }
+                if let Some(rel_id) = id_from_abs_path(&folder_path, file_path, &ignored_dirs) {
+                    if let Ok(content) = read_file_head(file_path, 8192) {
+                        let meta = entry.metadata().ok();
+                        let modified = meta
+                            .as_ref()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let created = meta
+                            .as_ref()
+                            .and_then(|m| m.created().ok())
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(modified);
+                        let title = extract_title(&content);
+                        let preview = generate_preview(&content);
+                        let id = make_note_id(&lf.id, is_primary, &rel_id);
+                        results.push(NoteMetadata {
+                            id,
+                            title,
+                            preview,
+                            modified,
+                            created,
+                            folder_id: lf.id.clone(),
+                            folder_name: lf.name.clone(),
+                            folder_path: lf.path.clone(),
+                            rel_path: rel_id,
+                        });
+                    }
                 }
             }
         }
@@ -942,15 +1603,7 @@ async fn list_notes(state: State<'_, AppState>) -> Result<Vec<NoteMetadata>, Str
     .await
     .map_err(|e| e.to_string())?;
 
-    let mut notes: Vec<NoteMetadata> = discovered
-        .into_iter()
-        .map(|(id, title, preview, modified)| NoteMetadata {
-            id,
-            title,
-            preview,
-            modified,
-        })
-        .collect();
+    let mut notes = discovered;
 
     // Load pinned note IDs from settings
     let pinned_ids: HashSet<String> = {
@@ -988,16 +1641,11 @@ async fn list_notes(state: State<'_, AppState>) -> Result<Vec<NoteMetadata>, Str
 
 #[tauri::command]
 async fn read_note(id: String, state: State<'_, AppState>) -> Result<Note, String> {
-    let folder = {
+    let file_path = {
         let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
+        let (_, abs, _, _, _) = resolve_note_path(&app_config, &id)?;
+        abs
     };
-
-    let folder_path = PathBuf::from(&folder);
-    let file_path = abs_path_from_id(&folder_path, &id)?;
     if !file_path.exists() {
         return Err("Note not found".to_string());
     }
@@ -1027,44 +1675,42 @@ async fn read_note(id: String, state: State<'_, AppState>) -> Result<Note, Strin
 
 #[tauri::command]
 async fn save_note(
+    app: AppHandle,
     id: Option<String>,
     content: String,
     state: State<'_, AppState>,
 ) -> Result<Note, String> {
-    let folder = {
+    let (folder_path, folder_id, is_primary) = {
         let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
+        let fid_opt = id.as_deref().and_then(|s| split_note_id(s).0);
+        resolve_folder_root(&app_config, fid_opt)?
     };
-    let folder_path = PathBuf::from(&folder);
 
     let title = extract_title(&content);
     let sanitized_leaf = sanitize_filename(&title);
 
-    // Determine the file ID and path, handling renames
+    // Determine the file ID and path, handling renames (preserving linked folder prefix)
     let (final_id, file_path, old_id) = if let Some(existing_id) = id {
-        // Preserve directory prefix for notes in subfolders
-        let (dir_prefix, desired_id) = if let Some(pos) = existing_id.rfind('/') {
-            let prefix = &existing_id[..pos];
+        let (_, existing_rel) = split_note_id(&existing_id);
+        let (dir_prefix, desired_rel) = if let Some(pos) = existing_rel.rfind('/') {
+            let prefix = &existing_rel[..pos];
             (Some(prefix.to_string()), format!("{}/{}", prefix, sanitized_leaf))
         } else {
             (None, sanitized_leaf.clone())
         };
 
-        let old_file_path = abs_path_from_id(&folder_path, &existing_id)?;
+        let old_file_path = abs_path_from_id(&folder_path, existing_rel)?;
 
-        if existing_id != desired_id {
-            let mut new_id = desired_id.clone();
+        if existing_rel != desired_rel {
+            let mut new_rel = desired_rel.clone();
             let mut counter = 1;
 
-            while new_id != existing_id
-                && abs_path_from_id(&folder_path, &new_id)
+            while new_rel != existing_rel
+                && abs_path_from_id(&folder_path, &new_rel)
                     .map(|p| p.exists())
                     .unwrap_or(false)
             {
-                new_id = if let Some(ref prefix) = dir_prefix {
+                new_rel = if let Some(ref prefix) = dir_prefix {
                     format!("{}/{}-{}", prefix, sanitized_leaf, counter)
                 } else {
                     format!("{}-{}", sanitized_leaf, counter)
@@ -1072,26 +1718,28 @@ async fn save_note(
                 counter += 1;
             }
 
-            let new_file_path = abs_path_from_id(&folder_path, &new_id)?;
-            (new_id, new_file_path, Some((existing_id, old_file_path)))
+            let new_file_path = abs_path_from_id(&folder_path, &new_rel)?;
+            let new_full_id = make_note_id(&folder_id, is_primary, &new_rel);
+            (new_full_id, new_file_path, Some((existing_id, old_file_path)))
         } else {
             (existing_id, old_file_path, None)
         }
     } else {
-        // New notes go in root
-        let mut new_id = sanitized_leaf.clone();
+        // New notes go in primary root
+        let mut new_rel = sanitized_leaf.clone();
         let mut counter = 1;
 
-        while abs_path_from_id(&folder_path, &new_id)
+        while abs_path_from_id(&folder_path, &new_rel)
             .map(|p| p.exists())
             .unwrap_or(false)
         {
-            new_id = format!("{}-{}", sanitized_leaf, counter);
+            new_rel = format!("{}-{}", sanitized_leaf, counter);
             counter += 1;
         }
 
-        let new_file_path = abs_path_from_id(&folder_path, &new_id)?;
-        (new_id, new_file_path, None)
+        let new_file_path = abs_path_from_id(&folder_path, &new_rel)?;
+        let new_full_id = make_note_id(&folder_id, is_primary, &new_rel);
+        (new_full_id, new_file_path, None)
     };
 
     // Write the file to the new path
@@ -1127,10 +1775,18 @@ async fn save_note(
         }
     }
 
-    // Update cache (remove old entry if renamed)
+    // Update cache and projects if renamed
     if let Some((ref old_id_str, _)) = old_id {
-        let mut cache = state.notes_cache.write().expect("cache write lock");
-        cache.remove(old_id_str);
+        {
+            let mut cache = state.notes_cache.write().expect("cache write lock");
+            cache.remove(old_id_str);
+        }
+        {
+            let mut app_config = state.app_config.write().expect("app_config write lock");
+            if update_projects_note_id(&mut app_config, old_id_str, &final_id) {
+                let _ = save_app_config(&app, &app_config);
+            }
+        }
     }
 
     Ok(Note {
@@ -1143,17 +1799,16 @@ async fn save_note(
 }
 
 #[tauri::command]
-async fn delete_note(id: String, state: State<'_, AppState>) -> Result<(), String> {
-    let folder = {
+async fn delete_note(
+    app: AppHandle,
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let file_path = {
         let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
+        let (_, abs, _, _, _) = resolve_note_path(&app_config, &id)?;
+        abs
     };
-
-    let folder_path = PathBuf::from(&folder);
-    let file_path = abs_path_from_id(&folder_path, &id)?;
     if file_path.exists() {
         fs::remove_file(&file_path)
             .await
@@ -1174,19 +1829,31 @@ async fn delete_note(id: String, state: State<'_, AppState>) -> Result<(), Strin
         cache.remove(&id);
     }
 
+    // Remove from projects
+    {
+        let mut app_config = state.app_config.write().expect("app_config write lock");
+        if remove_note_from_projects(&mut app_config, &id) {
+            let _ = save_app_config(&app, &app_config);
+        }
+    }
+
     Ok(())
 }
 
 #[tauri::command]
 async fn create_note(target_folder: Option<String>, state: State<'_, AppState>) -> Result<Note, String> {
-    let folder = {
-        let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
+    let (fid_opt, rel_folder) = match target_folder.as_deref() {
+        Some(tf) => {
+            let (f, r) = split_note_id(tf);
+            (f.map(|s| s.to_string()), r.trim_end_matches('/').to_string())
+        }
+        None => (None, String::new()),
     };
-    let folder_path = PathBuf::from(&folder);
+
+    let (folder_path, folder_id, is_primary) = {
+        let app_config = state.app_config.read().expect("app_config read lock");
+        resolve_folder_root(&app_config, fid_opt.as_deref())?
+    };
 
     // Get template from settings (default "Untitled")
     let template = {
@@ -1204,45 +1871,42 @@ async fn create_note(target_folder: Option<String>, state: State<'_, AppState>) 
     let sanitized = sanitize_filename(&expanded);
 
     // Prepend folder prefix if specified
-    let sanitized = if let Some(ref folder_prefix) = target_folder {
-        if folder_prefix.is_empty() {
-            sanitized
-        } else {
-            format!("{}/{}", folder_prefix.trim_end_matches('/'), sanitized)
-        }
-    } else {
+    let sanitized = if rel_folder.is_empty() {
         sanitized
+    } else {
+        format!("{}/{}", rel_folder, sanitized)
     };
 
     // Handle {counter} tag
     let has_counter = template.contains("{counter}");
-    let base_id = if has_counter {
+    let base_rel = if has_counter {
         sanitized.replace("{counter}", "1")
     } else {
         sanitized.clone()
     };
 
-    let mut final_id = base_id.clone();
+    let mut final_rel = base_rel.clone();
     let mut counter = if has_counter { 2 } else { 1 };
 
     // Ensure filename uniqueness
-    while abs_path_from_id(&folder_path, &final_id)
+    while abs_path_from_id(&folder_path, &final_rel)
         .map(|p| p.exists())
         .unwrap_or(false)
     {
         if has_counter {
-            final_id = sanitized.replace("{counter}", &counter.to_string());
+            final_rel = sanitized.replace("{counter}", &counter.to_string());
         } else {
-            final_id = format!("{}-{}", base_id, counter);
+            final_rel = format!("{}-{}", base_rel, counter);
         }
         counter += 1;
     }
 
     // Extract display title from filename
-    let display_title = extract_title_from_id(&final_id);
+    let display_title = extract_title_from_id(&final_rel);
+    let final_id = make_note_id(&folder_id, is_primary, &final_rel);
 
     let content = format!("# {}\n\n", display_title);
-    let file_path = abs_path_from_id(&folder_path, &final_id)?;
+    let file_path = abs_path_from_id(&folder_path, &final_rel)?;
 
     // Create parent directories (for templates like {year}/{month}/{day})
     if let Some(parent) = file_path.parent() {
@@ -1313,41 +1977,45 @@ fn validate_folder_path(path: &str) -> Result<(), String> {
 
 #[tauri::command]
 async fn list_folders(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    let folder = {
+    let folders = {
         let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
+        let list = collect_index_folders(&app_config);
+        if list.is_empty() {
+            return Err("Notes folder not set".to_string());
+        }
+        list
     };
-    let folder_path = PathBuf::from(&folder);
 
     let ignored_dirs = {
         let settings = state.settings.read().expect("settings read lock");
         get_effective_ignored_dirs(&settings)
     };
 
-    let fp = folder_path.clone();
     tokio::task::spawn_blocking(move || {
-        let mut folders = Vec::new();
+        let mut result = Vec::new();
         use walkdir::WalkDir;
-        for entry in WalkDir::new(&fp)
-            .max_depth(10)
-            .into_iter()
-            .filter_entry(|e| is_visible_notes_entry(e, &ignored_dirs))
-            .flatten()
-        {
-            if entry.file_type().is_dir() && entry.path() != fp {
-                if let Ok(rel) = entry.path().strip_prefix(&fp) {
-                    let rel_str = rel.to_string_lossy().replace('\\', "/");
-                    if !rel_str.is_empty() {
-                        folders.push(rel_str);
+        for (folder_id, fp, is_primary) in folders {
+            if !fp.exists() {
+                continue;
+            }
+            for entry in WalkDir::new(&fp)
+                .max_depth(10)
+                .into_iter()
+                .filter_entry(|e| is_visible_notes_entry(e, &ignored_dirs))
+                .flatten()
+            {
+                if entry.file_type().is_dir() && entry.path() != fp {
+                    if let Ok(rel) = entry.path().strip_prefix(&fp) {
+                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        if !rel_str.is_empty() {
+                            result.push(make_note_id(&folder_id, is_primary, &rel_str));
+                        }
                     }
                 }
             }
         }
-        folders.sort();
-        folders
+        result.sort();
+        result
     })
     .await
     .map_err(|e| format!("Failed to list folders: {}", e))
@@ -1355,19 +2023,17 @@ async fn list_folders(state: State<'_, AppState>) -> Result<Vec<String>, String>
 
 #[tauri::command]
 async fn create_folder(path: String, state: State<'_, AppState>) -> Result<(), String> {
-    let folder = {
+    let (fid_opt, rel_path) = split_note_id(&path);
+    let (folder_root, _, _) = {
         let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
+        resolve_folder_root(&app_config, fid_opt)?
     };
 
-    validate_folder_path(&path)?;
+    validate_folder_path(rel_path)?;
 
-    let target = PathBuf::from(&folder).join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let target = folder_root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
 
-    if !target.starts_with(&folder) {
+    if !target.starts_with(&folder_root) {
         return Err("Invalid path: escapes notes folder".to_string());
     }
 
@@ -1380,19 +2046,17 @@ async fn create_folder(path: String, state: State<'_, AppState>) -> Result<(), S
 
 #[tauri::command]
 async fn delete_folder(path: String, state: State<'_, AppState>) -> Result<(), String> {
-    let folder = {
+    let (fid_opt, rel_path) = split_note_id(&path);
+    let (folder_root, _, _) = {
         let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
+        resolve_folder_root(&app_config, fid_opt)?
     };
 
-    validate_folder_path(&path)?;
+    validate_folder_path(rel_path)?;
 
-    let target = PathBuf::from(&folder).join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let target = folder_root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
 
-    if !target.starts_with(&folder) {
+    if !target.starts_with(&folder_root) {
         return Err("Invalid path: escapes notes folder".to_string());
     }
 
@@ -1430,19 +2094,25 @@ async fn delete_folder(path: String, state: State<'_, AppState>) -> Result<(), S
 
 #[tauri::command]
 async fn rename_folder(
+    app: AppHandle,
     old_path: String,
     new_name: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let folder = {
+    let (fid_opt, old_rel) = split_note_id(&old_path);
+    let (folder_root, folder_id, is_primary, primary_folder, index_folders) = {
         let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
+        let (root, fid, prim) = resolve_folder_root(&app_config, fid_opt)?;
+        (
+            root,
+            fid,
+            prim,
+            app_config.notes_folder.clone(),
+            collect_index_folders(&app_config),
+        )
     };
 
-    validate_folder_path(&old_path)?;
+    validate_folder_path(old_rel)?;
 
     // Sanitize new name (no slashes allowed in the name itself)
     let sanitized_name = new_name
@@ -1453,8 +2123,7 @@ async fn rename_folder(
         return Err("Folder name cannot be empty".to_string());
     }
 
-    let folder_root = PathBuf::from(&folder);
-    let old_target = folder_root.join(old_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let old_target = folder_root.join(old_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
 
     if !old_target.starts_with(&folder_root) {
         return Err("Invalid path: escapes notes folder".to_string());
@@ -1474,13 +2143,14 @@ async fn rename_folder(
     }
 
     // Compute old and new path prefixes for updating IDs
-    let old_prefix = format!("{}/", old_path);
-    let new_path = if old_path.contains('/') {
-        let parent = &old_path[..old_path.rfind('/').unwrap()];
+    let new_rel = if old_rel.contains('/') {
+        let parent = &old_rel[..old_rel.rfind('/').unwrap()];
         format!("{}/{}", parent, sanitized_name)
     } else {
         sanitized_name.clone()
     };
+    let new_path = make_note_id(&folder_id, is_primary, &new_rel);
+    let old_prefix = format!("{}/", old_path);
     let new_prefix = format!("{}/", new_path);
 
     // Rename on disk
@@ -1489,7 +2159,7 @@ async fn rename_folder(
         .map_err(|e| e.to_string())?;
 
     // Update pinned note IDs in settings
-    {
+    if let Some(ref pf) = primary_folder {
         let mut settings = state.settings.write().expect("settings write lock");
         if let Some(ref mut pinned) = settings.pinned_note_ids {
             for id in pinned.iter_mut() {
@@ -1500,8 +2170,15 @@ async fn rename_folder(
                 }
             }
         }
-        // Save settings
-        let _ = save_settings(&folder, &settings);
+        let _ = save_settings(pf, &settings);
+    }
+
+    // Update project note IDs
+    {
+        let mut app_config = state.app_config.write().expect("app_config write lock");
+        if update_projects_prefix(&mut app_config, &old_prefix, &new_prefix) {
+            let _ = save_app_config(&app, &app_config);
+        }
     }
 
     // Update cache
@@ -1518,12 +2195,13 @@ async fn rename_folder(
         for (old_id, new_id) in updates {
             if let Some(mut meta) = cache.remove(&old_id) {
                 meta.id = new_id.clone();
+                meta.rel_path = split_note_id(&new_id).1.to_string();
                 cache.insert(new_id, meta);
             }
         }
     }
 
-    // Rebuild search index for affected notes
+    // Sync search index for affected notes
     {
         let index = state.search_index.lock().expect("search index mutex");
         if let Some(ref search_index) = *index {
@@ -1531,7 +2209,7 @@ async fn rename_folder(
                 let settings = state.settings.read().expect("settings read lock");
                 get_effective_ignored_dirs(&settings)
             };
-            let _ = search_index.rebuild_index(&folder_root, &ignored_dirs);
+            let _ = search_index.sync_index(&index_folders, &ignored_dirs);
         }
     }
 
@@ -1540,40 +2218,58 @@ async fn rename_folder(
 
 #[tauri::command]
 async fn move_note(
+    app: AppHandle,
     id: String,
     target_folder: String,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let folder = {
+    let (
+        source_path,
+        src_rel,
+        dest_root,
+        dest_fid,
+        dest_is_primary,
+        dest_rel_folder,
+        primary_folder,
+        index_folders,
+    ) = {
         let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
+        let (_, src_abs, _, _, src_rel) = resolve_note_path(&app_config, &id)?;
+        let (dest_fid_opt, dest_rel) = split_note_id(&target_folder);
+        let (d_root, d_fid, d_prim) = resolve_folder_root(&app_config, dest_fid_opt)?;
+        (
+            src_abs,
+            src_rel,
+            d_root,
+            d_fid,
+            d_prim,
+            dest_rel.trim_end_matches('/').to_string(),
+            app_config.notes_folder.clone(),
+            collect_index_folders(&app_config),
+        )
     };
-    let folder_root = PathBuf::from(&folder);
-    let source_path = abs_path_from_id(&folder_root, &id)?;
 
     if !source_path.exists() {
         return Err("Note not found".to_string());
     }
 
-    // Extract the filename (leaf) from the note ID
-    let leaf = id.rsplit('/').next().unwrap_or(&id);
+    // Extract the filename (leaf) from the note's relative path
+    let leaf = src_rel.rsplit('/').next().unwrap_or(&src_rel);
 
-    // Build new ID
-    let new_id = if target_folder.is_empty() {
+    // Build new relative path and full ID
+    let new_rel = if dest_rel_folder.is_empty() {
         leaf.to_string()
     } else {
-        validate_folder_path(&target_folder)?;
-        format!("{}/{}", target_folder, leaf)
+        validate_folder_path(&dest_rel_folder)?;
+        format!("{}/{}", dest_rel_folder, leaf)
     };
+    let new_id = make_note_id(&dest_fid, dest_is_primary, &new_rel);
 
     if new_id == id {
         return Ok(id);
     }
 
-    let dest_path = abs_path_from_id(&folder_root, &new_id)?;
+    let dest_path = abs_path_from_id(&dest_root, &new_rel)?;
 
     // Ensure target directory exists
     if let Some(parent) = dest_path.parent() {
@@ -1585,12 +2281,18 @@ async fn move_note(
         return Err("A note with that name already exists in the target folder".to_string());
     }
 
-    tokio::fs::rename(&source_path, &dest_path)
-        .await
-        .map_err(|e| e.to_string())?;
+    // Move file (fallback to copy+remove if moving across drives)
+    if tokio::fs::rename(&source_path, &dest_path).await.is_err() {
+        tokio::fs::copy(&source_path, &dest_path)
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::fs::remove_file(&source_path)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
 
     // Update pinned note IDs
-    {
+    if let Some(ref pf) = primary_folder {
         let mut settings = state.settings.write().expect("settings write lock");
         if let Some(ref mut pinned) = settings.pinned_note_ids {
             for pin_id in pinned.iter_mut() {
@@ -1599,7 +2301,15 @@ async fn move_note(
                 }
             }
         }
-        let _ = save_settings(&folder, &settings);
+        let _ = save_settings(pf, &settings);
+    }
+
+    // Update project note IDs
+    {
+        let mut app_config = state.app_config.write().expect("app_config write lock");
+        if update_projects_note_id(&mut app_config, &id, &new_id) {
+            let _ = save_app_config(&app, &app_config);
+        }
     }
 
     // Update cache
@@ -1607,11 +2317,12 @@ async fn move_note(
         let mut cache = state.notes_cache.write().expect("cache write lock");
         if let Some(mut meta) = cache.remove(&id) {
             meta.id = new_id.clone();
+            meta.rel_path = new_rel;
             cache.insert(new_id.clone(), meta);
         }
     }
 
-    // Rebuild search index
+    // Sync search index
     {
         let index = state.search_index.lock().expect("search index mutex");
         if let Some(ref search_index) = *index {
@@ -1619,7 +2330,7 @@ async fn move_note(
                 let settings = state.settings.read().expect("settings read lock");
                 get_effective_ignored_dirs(&settings)
             };
-            let _ = search_index.rebuild_index(&folder_root, &ignored_dirs);
+            let _ = search_index.sync_index(&index_folders, &ignored_dirs);
         }
     }
 
@@ -1628,25 +2339,44 @@ async fn move_note(
 
 #[tauri::command]
 async fn move_folder(
+    app: AppHandle,
     path: String,
     target_parent: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let folder = {
+    let (
+        src_root,
+        src_rel,
+        dest_root,
+        dest_fid,
+        dest_is_primary,
+        dest_rel_parent,
+        primary_folder,
+        index_folders,
+    ) = {
         let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
+        let (src_fid_opt, s_rel) = split_note_id(&path);
+        let (s_root, _, _) = resolve_folder_root(&app_config, src_fid_opt)?;
+        let (dest_fid_opt, d_rel) = split_note_id(&target_parent);
+        let (d_root, d_fid, d_prim) = resolve_folder_root(&app_config, dest_fid_opt)?;
+        (
+            s_root,
+            s_rel.to_string(),
+            d_root,
+            d_fid,
+            d_prim,
+            d_rel.trim_end_matches('/').to_string(),
+            app_config.notes_folder.clone(),
+            collect_index_folders(&app_config),
+        )
     };
 
-    validate_folder_path(&path)?;
-    if !target_parent.is_empty() {
-        validate_folder_path(&target_parent)?;
+    validate_folder_path(&src_rel)?;
+    if !dest_rel_parent.is_empty() {
+        validate_folder_path(&dest_rel_parent)?;
     }
 
-    let folder_root = PathBuf::from(&folder);
-    let source = folder_root.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let source = src_root.join(src_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
 
     if !source.is_dir() {
         return Err("Source is not a directory".to_string());
@@ -1659,11 +2389,11 @@ async fn move_folder(
         .to_string_lossy()
         .to_string();
 
-    let dest = if target_parent.is_empty() {
-        folder_root.join(&name)
+    let dest = if dest_rel_parent.is_empty() {
+        dest_root.join(&name)
     } else {
-        folder_root
-            .join(target_parent.replace('/', std::path::MAIN_SEPARATOR_STR))
+        dest_root
+            .join(dest_rel_parent.replace('/', std::path::MAIN_SEPARATOR_STR))
             .join(&name)
     };
 
@@ -1682,12 +2412,13 @@ async fn move_folder(
     }
 
     // Compute old and new path prefixes for updating IDs
-    let old_prefix = format!("{}/", path);
-    let new_path = if target_parent.is_empty() {
+    let new_rel = if dest_rel_parent.is_empty() {
         name.clone()
     } else {
-        format!("{}/{}", target_parent, name)
+        format!("{}/{}", dest_rel_parent, name)
     };
+    let new_path = make_note_id(&dest_fid, dest_is_primary, &new_rel);
+    let old_prefix = format!("{}/", path);
     let new_prefix = format!("{}/", new_path);
 
     tokio::fs::rename(&source, &dest)
@@ -1695,7 +2426,7 @@ async fn move_folder(
         .map_err(|e| e.to_string())?;
 
     // Update pinned note IDs
-    {
+    if let Some(ref pf) = primary_folder {
         let mut settings = state.settings.write().expect("settings write lock");
         if let Some(ref mut pinned) = settings.pinned_note_ids {
             for pin_id in pinned.iter_mut() {
@@ -1704,7 +2435,15 @@ async fn move_folder(
                 }
             }
         }
-        let _ = save_settings(&folder, &settings);
+        let _ = save_settings(pf, &settings);
+    }
+
+    // Update project note IDs
+    {
+        let mut app_config = state.app_config.write().expect("app_config write lock");
+        if update_projects_prefix(&mut app_config, &old_prefix, &new_prefix) {
+            let _ = save_app_config(&app, &app_config);
+        }
     }
 
     // Update cache
@@ -1721,12 +2460,13 @@ async fn move_folder(
         for (old_id, new_id) in updates {
             if let Some(mut meta) = cache.remove(&old_id) {
                 meta.id = new_id.clone();
+                meta.rel_path = split_note_id(&new_id).1.to_string();
                 cache.insert(new_id, meta);
             }
         }
     }
 
-    // Rebuild search index
+    // Sync search index
     {
         let index = state.search_index.lock().expect("search index mutex");
         if let Some(ref search_index) = *index {
@@ -1734,7 +2474,7 @@ async fn move_folder(
                 let settings = state.settings.read().expect("settings read lock");
                 get_effective_ignored_dirs(&settings)
             };
-            let _ = search_index.rebuild_index(&folder_root, &ignored_dirs);
+            let _ = search_index.sync_index(&index_folders, &ignored_dirs);
         }
     }
 
@@ -1996,11 +2736,28 @@ async fn import_file_to_folder(
         .collect::<Vec<_>>()
         .join(" ");
 
+    let (folder_id, folder_name) = {
+        let app_config = state.app_config.read().expect("app_config read lock");
+        let fp = PathBuf::from(&folder);
+        let fid = app_config
+            .linked_folders
+            .iter()
+            .find(|lf| paths_match(Path::new(&lf.path), &fp))
+            .map(|lf| (lf.id.clone(), lf.name.clone()))
+            .unwrap_or_else(|| (make_folder_id(&fp), folder_display_name(&fp)));
+        fid
+    };
+
     let metadata = NoteMetadata {
-        id: final_id,
+        id: final_id.clone(),
         title: extracted_title,
         preview,
         modified,
+        created: modified,
+        folder_id,
+        folder_name,
+        folder_path: folder,
+        rel_path: final_id,
     };
 
     // Update notes cache so fallback search sees the imported note immediately
@@ -2052,15 +2809,13 @@ async fn search_notes(query: String, state: State<'_, AppState>) -> Result<Vec<S
 
 // Fallback search when Tantivy index isn't available - searches title and full content
 async fn fallback_search(query: &str, state: &State<'_, AppState>) -> Result<Vec<SearchResult>, String> {
-    let folder = {
-        let app_config = state.app_config.read().expect("app_config read lock");
-        app_config.notes_folder.clone()
+    let app_config_snapshot = {
+        state.app_config.read().expect("app_config read lock").clone()
     };
 
-    let folder = match folder {
-        Some(f) => f,
-        None => return Ok(vec![]),
-    };
+    if app_config_snapshot.notes_folder.is_none() && app_config_snapshot.linked_folders.is_empty() {
+        return Ok(vec![]);
+    }
 
     // Collect cache data upfront to avoid holding lock during async operations
     let cache_data: Vec<(String, String, String, i64)> = {
@@ -2078,7 +2833,6 @@ async fn fallback_search(query: &str, state: &State<'_, AppState>) -> Result<Vec
             .collect()
     };
 
-    let folder_path = PathBuf::from(&folder);
     let query_lower = query.to_lowercase();
     let mut results: Vec<SearchResult> = Vec::new();
 
@@ -2091,8 +2845,8 @@ async fn fallback_search(query: &str, state: &State<'_, AppState>) -> Result<Vec
         }
 
         // Read file content asynchronously and search in it
-        let file_path = match abs_path_from_id(&folder_path, &id) {
-            Ok(p) => p,
+        let file_path = match resolve_note_path(&app_config_snapshot, &id) {
+            Ok((_, p, _, _, _)) => p,
             Err(_) => continue,
         };
         if let Ok(content) = tokio::fs::read_to_string(&file_path).await {
@@ -2134,11 +2888,10 @@ struct FileChangeEvent {
 
 fn setup_file_watcher(
     app: AppHandle,
-    notes_folder: &str,
+    watch_folders: Vec<(String, PathBuf, bool)>,
     debounce_map: Arc<Mutex<HashMap<PathBuf, Instant>>>,
 ) -> Result<FileWatcherState, String> {
-    let folder_path = PathBuf::from(notes_folder);
-    let notes_root = folder_path.clone();
+    let folders_for_cb = watch_folders.clone();
     let app_handle = app.clone();
 
     let watcher = RecommendedWatcher::new(
@@ -2153,7 +2906,11 @@ fn setup_file_watcher(
                         DEFAULT_IGNORED_DIRS.iter().map(|s| s.to_string()).collect()
                     };
 
-                    let note_id = match id_from_abs_path(&notes_root, path, &ignored_dirs) {
+                    let note_id = folders_for_cb.iter().find_map(|(fid, root, is_primary)| {
+                        id_from_abs_path(root, path, &ignored_dirs)
+                            .map(|rel| make_note_id(fid, *is_primary, &rel))
+                    });
+                    let note_id = match note_id {
                         Some(id) => id,
                         None => continue,
                     };
@@ -2242,22 +2999,25 @@ fn setup_file_watcher(
 
     let mut watcher = watcher;
 
-    // Watch the notes folder recursively for .md files in subfolders
-    watcher
-        .watch(&folder_path, RecursiveMode::Recursive)
-        .map_err(|e| e.to_string())?;
+    // Watch all linked folders recursively for .md files in subfolders
+    for (_, folder_path, _) in &watch_folders {
+        if folder_path.exists() {
+            let _ = watcher.watch(folder_path, RecursiveMode::Recursive);
+        }
+    }
 
     Ok(FileWatcherState { watcher })
 }
 
 #[tauri::command]
 fn start_file_watcher(app: AppHandle, state: State<AppState>) -> Result<(), String> {
-    let folder = {
+    let folders = {
         let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
+        let list = collect_index_folders(&app_config);
+        if list.is_empty() {
+            return Err("Notes folder not set".to_string());
+        }
+        list
     };
 
     // Clean up debounce map before starting
@@ -2265,7 +3025,7 @@ fn start_file_watcher(app: AppHandle, state: State<AppState>) -> Result<(), Stri
 
     let watcher_state = setup_file_watcher(
         app,
-        &folder,
+        folders,
         Arc::clone(&state.debounce_map),
     )?;
 
@@ -2407,13 +3167,109 @@ async fn copy_image_to_assets(
 }
 
 #[tauri::command]
+async fn save_diagram_svg(
+    kind: String,
+    svg_content: String,
+    existing_path: Option<String>,
+    note_folder_path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    if !matches!(kind.as_str(), "drawio" | "excalidraw") {
+        return Err("Invalid diagram kind".to_string());
+    }
+    if svg_content.trim().is_empty() {
+        return Err("Diagram SVG content is empty".to_string());
+    }
+
+    // Overwrite existing diagram file if editing
+    if let Some(existing) = existing_path {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            let target = PathBuf::from(trimmed);
+            let name = target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if name.ends_with(".drawio.svg") || name.ends_with(".excalidraw.svg") {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                fs::write(&target, svg_content.as_bytes())
+                    .await
+                    .map_err(|e| format!("Failed to save diagram: {}", e))?;
+                return Ok(target.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    let folder = match note_folder_path {
+        Some(f) if !f.trim().is_empty() => f,
+        _ => {
+            let app_config = state.app_config.read().expect("app_config read lock");
+            app_config
+                .notes_folder
+                .clone()
+                .ok_or("Notes folder not set")?
+        }
+    };
+
+    let assets_dir = PathBuf::from(&folder).join("assets");
+    fs::create_dir_all(&assets_dir)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let mut target_name = format!("diagram-{}.{}.svg", timestamp, kind);
+    let mut counter = 1;
+    let mut target_path = assets_dir.join(&target_name);
+    while target_path.exists() {
+        target_name = format!("diagram-{}-{}.{}.svg", timestamp, counter, kind);
+        target_path = assets_dir.join(&target_name);
+        counter += 1;
+    }
+
+    fs::write(&target_path, svg_content.as_bytes())
+        .await
+        .map_err(|e| format!("Failed to write diagram file: {}", e))?;
+
+    Ok(target_path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn read_diagram_svg(file_path: String) -> Result<String, String> {
+    let path = PathBuf::from(&file_path);
+    if !path.is_file() {
+        return Err(format!("Diagram file not found: {}", file_path));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if ext != "svg" {
+        return Err("Only SVG diagram files are supported".to_string());
+    }
+    fs::read_to_string(&path)
+        .await
+        .map_err(|e| format!("Failed to read diagram file: {}", e))
+}
+
+#[tauri::command]
 fn rebuild_search_index(state: State<AppState>) -> Result<(), String> {
-    let folder = {
+    let folders = {
         let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
+        let list = collect_index_folders(&app_config);
+        if list.is_empty() {
+            return Err("Notes folder not set".to_string());
+        }
+        list
     };
 
     let ignored_dirs = {
@@ -2424,7 +3280,7 @@ fn rebuild_search_index(state: State<AppState>) -> Result<(), String> {
     let index = state.search_index.lock().expect("search index mutex");
     match index.as_ref() {
         Some(search_index) => search_index
-            .rebuild_index(&PathBuf::from(&folder), &ignored_dirs)
+            .rebuild_index(&folders, &ignored_dirs)
             .map_err(|e| e.to_string()),
         None => Err("Search index not initialized".to_string()),
     }
@@ -3497,54 +4353,600 @@ async fn ai_execute_ollama(
     }
 }
 
-/// Check if a markdown file is inside the configured notes folder.
-/// If so, emit a "select-note" event to the main window and focus it, returning true.
-/// Returns false on any failure so callers can fall back to create_preview_window.
+/// Open a markdown file in the main window.
+/// If the file is already inside a linked folder, select it there.
+/// Otherwise, automatically link its parent folder first, then select it in the main window.
 fn try_select_in_notes_folder(app: &AppHandle, path: &Path) -> bool {
     let state = match app.try_state::<AppState>() {
         Some(s) => s,
         None => return false,
     };
 
-    let notes_folder = state
-        .app_config
-        .read()
-        .expect("app_config read lock")
-        .notes_folder
-        .clone();
-
-    let folder = match notes_folder {
-        Some(f) => f,
-        None => return false,
+    let canonical_file = match path.canonicalize() {
+        Ok(f) => f,
+        Err(_) => return false,
     };
 
-    let folder_path = PathBuf::from(&folder);
-    let (canonical_file, canonical_folder) = match (path.canonicalize(), folder_path.canonicalize())
-    {
-        (Ok(f), Ok(d)) => (f, d),
-        _ => return false,
+    // Check if the file is already inside any linked folder
+    let matched = {
+        let app_config = state.app_config.read().expect("app_config read lock");
+        find_linked_folder_for_path(&app_config, &canonical_file)
     };
 
-    if !canonical_file.starts_with(&canonical_folder) {
-        return false;
-    }
+    // If not in any linked folder, auto-link its parent folder
+    let (linked_folder, is_primary) = match matched {
+        Some(m) => m,
+        None => {
+            let parent = match path.parent() {
+                Some(p) if p.is_dir() => p,
+                _ => return false,
+            };
+            match ensure_folder_linked(app, &state, parent) {
+                Ok(res) => res,
+                Err(_) => return false,
+            }
+        }
+    };
+
+    let canonical_folder = match PathBuf::from(&linked_folder.path).canonicalize() {
+        Ok(d) => d,
+        Err(_) => return false,
+    };
 
     let ignored_dirs = {
         let settings = state.settings.read().expect("settings read lock");
         get_effective_ignored_dirs(&settings)
     };
 
-    let note_id = match id_from_abs_path(&canonical_folder, &canonical_file, &ignored_dirs) {
+    let rel_id = match id_from_abs_path(&canonical_folder, &canonical_file, &ignored_dirs) {
         Some(id) => id,
         None => return false,
     };
+    let note_id = make_note_id(&linked_folder.id, is_primary, &rel_id);
 
+    {
+        let mut pending = state.pending_note_id.lock().expect("pending_note_id mutex");
+        *pending = Some(note_id.clone());
+    }
     let _ = app.emit_to("main", "select-note", note_id);
     if let Some(main_window) = app.get_webview_window("main") {
         let _ = main_window.show();
         let _ = main_window.set_focus();
     }
     true
+}
+
+#[tauri::command]
+fn take_pending_note_id(state: State<AppState>) -> Option<String> {
+    let mut pending = state.pending_note_id.lock().expect("pending_note_id mutex");
+    pending.take()
+}
+
+#[tauri::command]
+fn get_linked_folders(state: State<AppState>) -> Vec<LinkedFolder> {
+    let app_config = state.app_config.read().expect("app_config read lock");
+    app_config.linked_folders.clone()
+}
+
+#[tauri::command]
+fn link_folder(
+    app: AppHandle,
+    path: String,
+    state: State<AppState>,
+) -> Result<LinkedFolder, String> {
+    let normalized = normalize_notes_folder_path(&path)?;
+    let (linked, _) = ensure_folder_linked(&app, &state, &normalized)?;
+    Ok(linked)
+}
+
+#[tauri::command]
+fn unlink_folder(
+    app: AppHandle,
+    folder_id: String,
+    state: State<AppState>,
+) -> Result<(), String> {
+    let (index_folders, was_primary) = {
+        let mut app_config = state.app_config.write().expect("app_config write lock");
+        if app_config.linked_folders.len() <= 1 {
+            return Err("Cannot unlink the only remaining folder".to_string());
+        }
+
+        let target = app_config
+            .linked_folders
+            .iter()
+            .find(|lf| lf.id == folder_id)
+            .cloned()
+            .ok_or("Linked folder not found")?;
+
+        let was_primary = app_config
+            .notes_folder
+            .as_deref()
+            .map(|p| paths_match(Path::new(p), Path::new(&target.path)))
+            .unwrap_or(false);
+
+        app_config.linked_folders.retain(|lf| lf.id != folder_id);
+
+        if was_primary {
+            app_config.notes_folder = app_config.linked_folders.first().map(|lf| lf.path.clone());
+        }
+
+        // Remove notes belonging to this folder from projects and project groups
+        let prefix = format!("{}::", folder_id);
+        for proj in &mut app_config.projects {
+            proj.note_ids.retain(|nid| !nid.starts_with(&prefix));
+            proj.linked_folder_ids.retain(|fid| fid != &folder_id);
+            for grp in &mut proj.groups {
+                grp.note_ids.retain(|nid| !nid.starts_with(&prefix));
+            }
+        }
+
+        save_app_config(&app, &app_config).map_err(|e| e.to_string())?;
+        (collect_index_folders(&app_config), was_primary)
+    };
+
+    // Refresh file watcher
+    if let Ok(watcher_state) = setup_file_watcher(
+        app.clone(),
+        index_folders.clone(),
+        Arc::clone(&state.debounce_map),
+    ) {
+        let mut fw = state.file_watcher.lock().expect("file watcher mutex");
+        *fw = Some(watcher_state);
+    }
+
+    // Re-sync search index in background
+    {
+        let mut index = state.search_index.lock().expect("search index mutex");
+        *index = None;
+    }
+    let ignored_dirs = {
+        let settings = state.settings.read().expect("settings read lock");
+        get_effective_ignored_dirs(&settings)
+    };
+    spawn_search_index_init(app.clone(), index_folders, ignored_dirs, was_primary);
+
+    let _ = app.emit("linked-folders-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn open_file_in_workspace(
+    app: AppHandle,
+    path: String,
+    state: State<AppState>,
+) -> Result<String, String> {
+    let file_path = PathBuf::from(&path);
+    if !file_path.is_file() {
+        return Err(format!("File not found: {}", path));
+    }
+    if !is_markdown_extension(&file_path) {
+        return Err("Only markdown (.md, .markdown) files are supported".to_string());
+    }
+
+    let canonical_file = file_path
+        .canonicalize()
+        .map_err(|e| format!("Invalid file path: {}", e))?;
+
+    let matched = {
+        let app_config = state.app_config.read().expect("app_config read lock");
+        find_linked_folder_for_path(&app_config, &canonical_file)
+    };
+
+    let (linked_folder, is_primary) = match matched {
+        Some(m) => m,
+        None => {
+            let parent = file_path
+                .parent()
+                .ok_or("Cannot determine file's parent folder")?;
+            ensure_folder_linked(&app, &state, parent)?
+        }
+    };
+
+    let canonical_folder = PathBuf::from(&linked_folder.path)
+        .canonicalize()
+        .map_err(|e| format!("Invalid folder path: {}", e))?;
+
+    let ignored_dirs = {
+        let settings = state.settings.read().expect("settings read lock");
+        get_effective_ignored_dirs(&settings)
+    };
+
+    let rel_id = id_from_abs_path(&canonical_folder, &canonical_file, &ignored_dirs)
+        .ok_or("Could not resolve note ID for this file")?;
+    Ok(make_note_id(&linked_folder.id, is_primary, &rel_id))
+}
+
+#[tauri::command]
+fn get_projects(state: State<AppState>) -> Vec<Project> {
+    let app_config = state.app_config.read().expect("app_config read lock");
+    app_config.projects.clone()
+}
+
+#[tauri::command]
+fn create_project(
+    app: AppHandle,
+    name: String,
+    color: Option<String>,
+    state: State<AppState>,
+) -> Result<Project, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Project name cannot be empty".to_string());
+    }
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let project = Project {
+        id: format!("proj-{}", timestamp),
+        name: trimmed.to_string(),
+        color,
+        note_ids: Vec::new(),
+        groups: Vec::new(),
+        linked_folder_ids: Vec::new(),
+    };
+
+    let mut app_config = state.app_config.write().expect("app_config write lock");
+    app_config.projects.push(project.clone());
+    save_app_config(&app, &app_config).map_err(|e| e.to_string())?;
+    Ok(project)
+}
+
+#[tauri::command]
+fn rename_project(
+    app: AppHandle,
+    project_id: String,
+    name: String,
+    state: State<AppState>,
+) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Project name cannot be empty".to_string());
+    }
+    let mut app_config = state.app_config.write().expect("app_config write lock");
+    let proj = app_config
+        .projects
+        .iter_mut()
+        .find(|p| p.id == project_id)
+        .ok_or("Project not found")?;
+    proj.name = trimmed.to_string();
+    save_app_config(&app, &app_config).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_project(
+    app: AppHandle,
+    project_id: String,
+    state: State<AppState>,
+) -> Result<(), String> {
+    let mut app_config = state.app_config.write().expect("app_config write lock");
+    app_config.projects.retain(|p| p.id != project_id);
+    save_app_config(&app, &app_config).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn assign_note_to_project(
+    app: AppHandle,
+    note_id: String,
+    project_id: Option<String>,
+    state: State<AppState>,
+) -> Result<(), String> {
+    let mut app_config = state.app_config.write().expect("app_config write lock");
+    apply_assign_notes_to_project(&mut app_config, &[note_id], project_id.as_deref(), None)?;
+    save_app_config(&app, &app_config).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn assign_notes_to_project(
+    app: AppHandle,
+    note_ids: Vec<String>,
+    project_id: Option<String>,
+    group_id: Option<String>,
+    state: State<AppState>,
+) -> Result<(), String> {
+    let mut app_config = state.app_config.write().expect("app_config write lock");
+    apply_assign_notes_to_project(
+        &mut app_config,
+        &note_ids,
+        project_id.as_deref(),
+        group_id.as_deref(),
+    )?;
+    save_app_config(&app, &app_config).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn create_project_group(
+    app: AppHandle,
+    project_id: String,
+    name: String,
+    state: State<AppState>,
+) -> Result<ProjectGroup, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Group name cannot be empty".to_string());
+    }
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let group = ProjectGroup {
+        id: format!("grp-{}", timestamp),
+        name: trimmed.to_string(),
+        note_ids: Vec::new(),
+    };
+    let mut app_config = state.app_config.write().expect("app_config write lock");
+    let proj = app_config
+        .projects
+        .iter_mut()
+        .find(|p| p.id == project_id)
+        .ok_or("Project not found")?;
+    proj.groups.push(group.clone());
+    save_app_config(&app, &app_config).map_err(|e| e.to_string())?;
+    Ok(group)
+}
+
+#[tauri::command]
+fn rename_project_group(
+    app: AppHandle,
+    project_id: String,
+    group_id: String,
+    name: String,
+    state: State<AppState>,
+) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Group name cannot be empty".to_string());
+    }
+    let mut app_config = state.app_config.write().expect("app_config write lock");
+    let proj = app_config
+        .projects
+        .iter_mut()
+        .find(|p| p.id == project_id)
+        .ok_or("Project not found")?;
+    let grp = proj
+        .groups
+        .iter_mut()
+        .find(|g| g.id == group_id)
+        .ok_or("Group not found")?;
+    grp.name = trimmed.to_string();
+    save_app_config(&app, &app_config).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_project_group(
+    app: AppHandle,
+    project_id: String,
+    group_id: String,
+    state: State<AppState>,
+) -> Result<(), String> {
+    let mut app_config = state.app_config.write().expect("app_config write lock");
+    let proj = app_config
+        .projects
+        .iter_mut()
+        .find(|p| p.id == project_id)
+        .ok_or("Project not found")?;
+    if let Some(pos) = proj.groups.iter().position(|g| g.id == group_id) {
+        let removed = proj.groups.remove(pos);
+        // Keep notes in the project root when deleting a group
+        for nid in removed.note_ids {
+            if !proj.note_ids.contains(&nid) {
+                proj.note_ids.push(nid);
+            }
+        }
+    }
+    save_app_config(&app, &app_config).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn move_group_to_project(
+    app: AppHandle,
+    source_project_id: String,
+    group_id: String,
+    target_project_id: String,
+    state: State<AppState>,
+) -> Result<(), String> {
+    if source_project_id == target_project_id {
+        return Ok(());
+    }
+    let mut app_config = state.app_config.write().expect("app_config write lock");
+    let src_proj = app_config
+        .projects
+        .iter_mut()
+        .find(|p| p.id == source_project_id)
+        .ok_or("Source project not found")?;
+    let pos = src_proj
+        .groups
+        .iter()
+        .position(|g| g.id == group_id)
+        .ok_or("Group not found")?;
+    let group = src_proj.groups.remove(pos);
+
+    let dst_proj = app_config
+        .projects
+        .iter_mut()
+        .find(|p| p.id == target_project_id)
+        .ok_or("Target project not found")?;
+    dst_proj.groups.push(group);
+    save_app_config(&app, &app_config).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn merge_group_into_group(
+    app: AppHandle,
+    source_project_id: String,
+    source_group_id: String,
+    target_project_id: String,
+    target_group_id: String,
+    state: State<AppState>,
+) -> Result<(), String> {
+    if source_project_id == target_project_id && source_group_id == target_group_id {
+        return Ok(());
+    }
+    let mut app_config = state.app_config.write().expect("app_config write lock");
+    let src_proj = app_config
+        .projects
+        .iter_mut()
+        .find(|p| p.id == source_project_id)
+        .ok_or("Source project not found")?;
+    let pos = src_proj
+        .groups
+        .iter()
+        .position(|g| g.id == source_group_id)
+        .ok_or("Source group not found")?;
+    let removed = src_proj.groups.remove(pos);
+
+    let dst_proj = app_config
+        .projects
+        .iter_mut()
+        .find(|p| p.id == target_project_id)
+        .ok_or("Target project not found")?;
+    let dst_grp = dst_proj
+        .groups
+        .iter_mut()
+        .find(|g| g.id == target_group_id)
+        .ok_or("Target group not found")?;
+    for nid in removed.note_ids {
+        if !dst_grp.note_ids.contains(&nid) {
+            dst_grp.note_ids.push(nid);
+        }
+    }
+    save_app_config(&app, &app_config).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn assign_folder_to_project(
+    app: AppHandle,
+    folder_target: String,
+    project_id: Option<String>,
+    group_id: Option<String>,
+    state: State<AppState>,
+) -> Result<usize, String> {
+    // Collect all note IDs matching this folder (either a linked folder root or a subfolder)
+    let matching_ids: Vec<String> = {
+        let cache = state.notes_cache.read().expect("cache read lock");
+        if let Some(root_fid) = folder_target.strip_prefix("__linked__:") {
+            cache
+                .values()
+                .filter(|n| n.folder_id == root_fid)
+                .map(|n| n.id.clone())
+                .collect()
+        } else if folder_target.is_empty() {
+            // Primary root folder (all notes without "::")
+            cache
+                .values()
+                .filter(|n| !n.id.contains("::"))
+                .map(|n| n.id.clone())
+                .collect()
+        } else if folder_target.ends_with("::") {
+            // Secondary linked folder root
+            cache
+                .values()
+                .filter(|n| n.id.starts_with(&folder_target))
+                .map(|n| n.id.clone())
+                .collect()
+        } else {
+            // Subfolder inside primary or secondary folder
+            let prefix = format!("{}/", folder_target);
+            cache
+                .values()
+                .filter(|n| n.id.starts_with(&prefix))
+                .map(|n| n.id.clone())
+                .collect()
+        }
+    };
+
+    let count = matching_ids.len();
+    let mut app_config = state.app_config.write().expect("app_config write lock");
+    apply_assign_notes_to_project(
+        &mut app_config,
+        &matching_ids,
+        project_id.as_deref(),
+        group_id.as_deref(),
+    )?;
+
+    // Record linked folder association if it's a root linked folder
+    if let Some(root_fid) = folder_target.strip_prefix("__linked__:") {
+        for proj in &mut app_config.projects {
+            proj.linked_folder_ids.retain(|f| f != root_fid);
+        }
+        if let Some(ref pid) = project_id {
+            if let Some(proj) = app_config.projects.iter_mut().find(|p| &p.id == pid) {
+                if !proj.linked_folder_ids.iter().any(|f| f == root_fid) {
+                    proj.linked_folder_ids.push(root_fid.to_string());
+                }
+            }
+        }
+    }
+
+    save_app_config(&app, &app_config).map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
+#[tauri::command]
+fn get_sidebar_sort(state: State<AppState>) -> (String, String) {
+    let app_config = state.app_config.read().expect("app_config read lock");
+    let sort_by = app_config
+        .sidebar_sort_by
+        .clone()
+        .unwrap_or_else(|| "modified".to_string());
+    let sort_dir = app_config
+        .sidebar_sort_dir
+        .clone()
+        .unwrap_or_else(|| "desc".to_string());
+    (sort_by, sort_dir)
+}
+
+#[tauri::command]
+fn set_sidebar_sort(
+    app: AppHandle,
+    sort_by: String,
+    sort_dir: String,
+    state: State<AppState>,
+) -> Result<(), String> {
+    if !matches!(sort_by.as_str(), "modified" | "created" | "alpha") {
+        return Err("Invalid sort_by value".to_string());
+    }
+    if !matches!(sort_dir.as_str(), "asc" | "desc") {
+        return Err("Invalid sort_dir value".to_string());
+    }
+    let mut app_config = state.app_config.write().expect("app_config write lock");
+    app_config.sidebar_sort_by = Some(sort_by);
+    app_config.sidebar_sort_dir = Some(sort_dir);
+    save_app_config(&app, &app_config).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_sidebar_group_by(state: State<AppState>) -> String {
+    let app_config = state.app_config.read().expect("app_config read lock");
+    app_config
+        .sidebar_group_by
+        .clone()
+        .unwrap_or_else(|| "folders".to_string())
+}
+
+#[tauri::command]
+fn set_sidebar_group_by(
+    app: AppHandle,
+    mode: String,
+    state: State<AppState>,
+) -> Result<(), String> {
+    let valid = matches!(mode.as_str(), "folders" | "projects" | "both");
+    if !valid {
+        return Err("Invalid sidebar grouping mode".to_string());
+    }
+    let mut app_config = state.app_config.write().expect("app_config write lock");
+    app_config.sidebar_group_by = Some(mode);
+    save_app_config(&app, &app_config).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Check if a file extension is a supported markdown extension.
@@ -3583,7 +4985,7 @@ fn create_preview_window(app: &AppHandle, file_path: &str) -> Result<(), String>
     let url = format!("index.html?mode=preview&file={}", encoded_path);
 
     let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
-        .title(format!("{} — Scratch", filename))
+        .title(format!("{} — Gatuto", filename))
         .inner_size(800.0, 600.0)
         .min_inner_size(400.0, 300.0)
         .resizable(true)
@@ -3747,6 +5149,11 @@ pub fn run() {
                 }
             }
 
+            // Ensure linked_folders is populated and consistent with notes_folder
+            if ensure_linked_folders(&mut app_config) {
+                let _ = save_app_config(app.handle(), &app_config);
+            }
+
             // Load per-folder settings if notes folder is set
             let settings = if let Some(ref folder) = app_config.notes_folder {
                 load_settings(folder)
@@ -3754,33 +5161,38 @@ pub fn run() {
                 Settings::default()
             };
 
-            // Initialize search index if notes folder is set
             let ignored_dirs = get_effective_ignored_dirs(&settings);
-            let search_index = if let Some(ref folder) = app_config.notes_folder {
-                if let Ok(index_path) = get_search_index_path(app.handle()) {
-                    SearchIndex::new(&index_path).ok().inspect(|idx| {
-                        let _ = idx.rebuild_index(&PathBuf::from(folder), &ignored_dirs);
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let index_folders = collect_index_folders(&app_config);
+            let asset_dirs: Vec<String> = app_config
+                .linked_folders
+                .iter()
+                .map(|lf| lf.path.clone())
+                .collect();
 
             let state = AppState {
                 app_config: RwLock::new(app_config),
                 settings: RwLock::new(settings),
                 notes_cache: RwLock::new(HashMap::new()),
                 file_watcher: Mutex::new(None),
-                search_index: Mutex::new(search_index),
+                search_index: Mutex::new(None),
                 debounce_map: Arc::new(Mutex::new(HashMap::new())),
+                pending_note_id: Mutex::new(None),
             };
             app.manage(state);
 
-            // Add notes folder to asset protocol scope so images can be served
-            if let Some(ref folder) = app.state::<AppState>().app_config.read().expect("app_config read lock").notes_folder.clone() {
-                let _ = app.asset_protocol_scope().allow_directory(folder, true);
+            // Add all linked folders to asset protocol scope so images can be served
+            for dir in &asset_dirs {
+                let _ = app.asset_protocol_scope().allow_directory(dir, true);
+            }
+
+            // Initialize/sync search index in the background so window startup is never blocked
+            if !index_folders.is_empty() {
+                spawn_search_index_init(
+                    app.handle().clone(),
+                    index_folders,
+                    ignored_dirs,
+                    false,
+                );
             }
 
             // Handle CLI args on first launch; determine whether to show the main window.
@@ -3863,6 +5275,8 @@ pub fn run() {
             copy_to_clipboard,
             copy_image_to_assets,
             save_clipboard_image,
+            save_diagram_svg,
+            read_diagram_svg,
             open_folder_dialog,
             open_in_file_manager,
             open_url_safe,
@@ -3889,6 +5303,27 @@ pub fn run() {
             save_file_direct,
             import_file_to_folder,
             open_file_preview,
+            take_pending_note_id,
+            get_linked_folders,
+            link_folder,
+            unlink_folder,
+            open_file_in_workspace,
+            get_projects,
+            create_project,
+            rename_project,
+            delete_project,
+            assign_note_to_project,
+            assign_notes_to_project,
+            assign_folder_to_project,
+            create_project_group,
+            rename_project_group,
+            delete_project_group,
+            move_group_to_project,
+            merge_group_into_group,
+            get_sidebar_group_by,
+            set_sidebar_group_by,
+            get_sidebar_sort,
+            set_sidebar_sort,
             install_cli,
             uninstall_cli,
             get_cli_status,

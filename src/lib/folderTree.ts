@@ -1,4 +1,32 @@
-import type { NoteMetadata, FolderNode } from "../types/note";
+import type {
+  NoteMetadata,
+  FolderNode,
+  SidebarSortBy,
+  SidebarSortDir,
+} from "../types/note";
+
+export function compareNotes(
+  a: NoteMetadata,
+  b: NoteMetadata,
+  pinnedIds: Set<string>,
+  sortBy: SidebarSortBy = "modified",
+  sortDir: SidebarSortDir = "desc",
+): number {
+  const ap = pinnedIds.has(a.id);
+  const bp = pinnedIds.has(b.id);
+  if (ap !== bp) return ap ? -1 : 1;
+
+  let cmp = 0;
+  if (sortBy === "alpha") {
+    cmp = a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
+  } else if (sortBy === "created") {
+    cmp = (a.created || a.modified) - (b.created || b.modified);
+  } else {
+    cmp = a.modified - b.modified;
+  }
+
+  return sortDir === "asc" ? cmp : -cmp;
+}
 
 export interface FolderTreeData {
   rootNotes: NoteMetadata[];
@@ -9,23 +37,27 @@ export function buildFolderTree(
   notes: NoteMetadata[],
   pinnedIds: Set<string>,
   knownFolders?: string[],
+  folderPrefix = "",
+  sortBy: SidebarSortBy = "modified",
+  sortDir: SidebarSortDir = "desc",
 ): FolderTreeData {
   const rootNotes: NoteMetadata[] = [];
   const folderMap = new Map<string, FolderNode>();
 
-  function ensureFolder(path: string): FolderNode {
-    const existing = folderMap.get(path);
+  function ensureFolder(relPath: string): FolderNode {
+    const fullPath = folderPrefix ? `${folderPrefix}${relPath}` : relPath;
+    const existing = folderMap.get(fullPath);
     if (existing) return existing;
 
-    const parts = path.split("/");
+    const parts = relPath.split("/");
     const name = parts[parts.length - 1];
-    const node: FolderNode = { name, path, children: [], notes: [] };
-    folderMap.set(path, node);
+    const node: FolderNode = { name, path: fullPath, children: [], notes: [] };
+    folderMap.set(fullPath, node);
 
     if (parts.length > 1) {
-      const parentPath = parts.slice(0, -1).join("/");
-      const parent = ensureFolder(parentPath);
-      if (!parent.children.some((c) => c.path === path)) {
+      const parentRel = parts.slice(0, -1).join("/");
+      const parent = ensureFolder(parentRel);
+      if (!parent.children.some((c) => c.path === fullPath)) {
         parent.children.push(node);
       }
     }
@@ -36,16 +68,22 @@ export function buildFolderTree(
   // Ensure all known disk folders exist in the tree (even if empty)
   if (knownFolders) {
     for (const folderPath of knownFolders) {
-      ensureFolder(folderPath);
+      const rel = folderPrefix && folderPath.startsWith(folderPrefix)
+        ? folderPath.slice(folderPrefix.length)
+        : folderPath;
+      if (rel) {
+        ensureFolder(rel);
+      }
     }
   }
 
   for (const note of notes) {
-    const lastSlash = note.id.lastIndexOf("/");
+    const rel = note.relPath ?? note.id;
+    const lastSlash = rel.lastIndexOf("/");
     if (lastSlash === -1) {
       rootNotes.push(note);
     } else {
-      const folderPath = note.id.substring(0, lastSlash);
+      const folderPath = rel.substring(0, lastSlash);
       const folder = ensureFolder(folderPath);
       folder.notes.push(note);
     }
@@ -53,28 +91,21 @@ export function buildFolderTree(
 
   function sortNode(node: FolderNode) {
     node.children.sort((a, b) => a.name.localeCompare(b.name));
-    node.notes.sort((a, b) => {
-      const ap = pinnedIds.has(a.id);
-      const bp = pinnedIds.has(b.id);
-      if (ap !== bp) return ap ? -1 : 1;
-      return b.modified - a.modified;
-    });
+    node.notes.sort((a, b) => compareNotes(a, b, pinnedIds, sortBy, sortDir));
     node.children.forEach(sortNode);
   }
 
-  const topLevelFolders = Array.from(folderMap.values()).filter(
-    (f) => !f.path.includes("/"),
-  );
+  const topLevelFolders = Array.from(folderMap.values()).filter((f) => {
+    const rel = folderPrefix && f.path.startsWith(folderPrefix)
+      ? f.path.slice(folderPrefix.length)
+      : f.path;
+    return !rel.includes("/");
+  });
   topLevelFolders.sort((a, b) => a.name.localeCompare(b.name));
   topLevelFolders.forEach(sortNode);
 
-  // Sort root notes: pinned first, then by modified desc
-  rootNotes.sort((a, b) => {
-    const ap = pinnedIds.has(a.id);
-    const bp = pinnedIds.has(b.id);
-    if (ap !== bp) return ap ? -1 : 1;
-    return b.modified - a.modified;
-  });
+  // Sort root notes
+  rootNotes.sort((a, b) => compareNotes(a, b, pinnedIds, sortBy, sortDir));
 
   return { rootNotes, folders: topLevelFolders };
 }

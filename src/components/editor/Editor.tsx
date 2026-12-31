@@ -4,6 +4,8 @@ import {
   useRef,
   useCallback,
   useState,
+  lazy,
+  Suspense,
 } from "react";
 import {
   useEditor,
@@ -23,6 +25,20 @@ import { Markdown } from "@tiptap/markdown";
 import CodeBlockLowlight from "@tiptap/extension-code-block-lowlight";
 import { lowlight } from "./lowlight";
 import { CodeBlockView } from "./CodeBlockView";
+import { DiagramImageView } from "./DiagramImageView";
+import {
+  SingleItemListKeymap,
+  insertParsedMarkdownInList,
+  transformPastedSliceForList,
+  serializeSliceForClipboard,
+} from "./ListBehavior";
+
+const DrawioModal = lazy(() =>
+  import("./DrawioModal").then((m) => ({ default: m.DrawioModal })),
+);
+const ExcalidrawModal = lazy(() =>
+  import("./ExcalidrawModal").then((m) => ({ default: m.ExcalidrawModal })),
+);
 import { Extension, InputRule } from "@tiptap/core";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import {
@@ -1094,7 +1110,11 @@ export function Editor({
           ];
         },
       }),
-      Image.configure({
+      Image.extend({
+        addNodeView() {
+          return ReactNodeViewRenderer(DiagramImageView);
+        },
+      }).configure({
         inline: false,
         allowBase64: false,
       }),
@@ -1102,6 +1122,7 @@ export function Editor({
       TaskItem.configure({
         nested: true,
       }),
+      SingleItemListKeymap,
       TableKit.configure({
         table: {
           resizable: false,
@@ -1140,23 +1161,11 @@ export function Editor({
       },
       // Serialize copied text as markdown instead of plain text
       clipboardTextSerializer: (slice) => {
-        const fallback = slice.content.textBetween(
-          0,
-          slice.content.size,
-          "\n\n",
-        );
         const currentEditor = editorRef.current;
-        const manager = currentEditor?.storage.markdown?.manager;
-        if (!currentEditor || !manager) return fallback;
-        try {
-          const doc = currentEditor.schema.topNodeType.create(
-            null,
-            slice.content,
-          );
-          return manager.serialize(doc.toJSON());
-        } catch {
-          return fallback;
+        if (!currentEditor) {
+          return slice.content.textBetween(0, slice.content.size, "\n\n");
         }
+        return serializeSliceForClipboard(currentEditor, slice);
       },
       // Trap Tab key inside the editor
       handleKeyDown: (_view, event) => {
@@ -1167,6 +1176,9 @@ export function Editor({
         }
         return false;
       },
+      // Ensure HTML lists pasted from external apps merge at the receiving list's level
+      transformPasted: (slice, view) =>
+        transformPastedSliceForList(slice, view.state.selection.$from),
       // Handle markdown and image paste
       handlePaste: (_view, event) => {
         const clipboardData = event.clipboardData;
@@ -1239,7 +1251,9 @@ export function Editor({
           try {
             const parsed = manager.parse(text);
             if (parsed) {
-              currentEditor.commands.insertContent(parsed);
+              if (!insertParsedMarkdownInList(currentEditor, parsed)) {
+                currentEditor.commands.insertContent(parsed);
+              }
               return true;
             }
           } catch {
@@ -1766,12 +1780,147 @@ export function Editor({
     }
   }, [editor]);
 
+  // Diagram editor modal state (Draw.io & Excalidraw)
+  const [diagramModal, setDiagramModal] = useState<{
+    kind: "drawio" | "excalidraw";
+    existingPath?: string | null;
+    initialSvg?: string | null;
+    initialMermaid?: string | null;
+    targetPos?: number;
+    isFromMermaid?: boolean;
+  } | null>(null);
+
   // Listen for slash command image insertion
   useEffect(() => {
     const handler = () => handleAddImage();
     window.addEventListener("slash-command-image", handler);
     return () => window.removeEventListener("slash-command-image", handler);
   }, [handleAddImage]);
+
+  // Listen for slash command Draw.io & Excalidraw diagram creation
+  useEffect(() => {
+    const onDrawio = () => setDiagramModal({ kind: "drawio" });
+    const onExcalidraw = () => setDiagramModal({ kind: "excalidraw" });
+    const onEditDiagram = async (e: Event) => {
+      const detail = (
+        e as CustomEvent<{
+          kind: "drawio" | "excalidraw";
+          filePath: string;
+          pos?: number;
+        }>
+      ).detail;
+      if (!detail?.filePath) return;
+      try {
+        const svg = await invoke<string>("read_diagram_svg", {
+          filePath: detail.filePath,
+        });
+        setDiagramModal({
+          kind: detail.kind,
+          existingPath: detail.filePath,
+          initialSvg: svg,
+          targetPos: detail.pos,
+        });
+      } catch (err) {
+        console.error("Failed to read diagram:", err);
+        toast.error("No se pudo abrir el diagrama para editar");
+      }
+    };
+    const onConvertMermaid = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{
+          kind: "drawio" | "excalidraw";
+          code: string;
+          pos?: number;
+        }>
+      ).detail;
+      if (!detail) return;
+      setDiagramModal({
+        kind: detail.kind,
+        initialMermaid: detail.code,
+        targetPos: detail.pos,
+        isFromMermaid: true,
+      });
+    };
+
+    window.addEventListener("slash-command-drawio", onDrawio);
+    window.addEventListener("slash-command-excalidraw", onExcalidraw);
+    window.addEventListener("edit-diagram-image", onEditDiagram);
+    window.addEventListener("convert-mermaid-to-diagram", onConvertMermaid);
+    return () => {
+      window.removeEventListener("slash-command-drawio", onDrawio);
+      window.removeEventListener("slash-command-excalidraw", onExcalidraw);
+      window.removeEventListener("edit-diagram-image", onEditDiagram);
+      window.removeEventListener("convert-mermaid-to-diagram", onConvertMermaid);
+    };
+  }, []);
+
+  const handleSaveDiagram = useCallback(
+    async (svgContent: string) => {
+      if (!editor || !diagramModal) return;
+
+      // Determine the folder of the current note so assets/ lives next to it
+      let noteFolderPath: string | null = null;
+      if (currentNote?.path) {
+        const sepIdx = Math.max(
+          currentNote.path.lastIndexOf("\\"),
+          currentNote.path.lastIndexOf("/"),
+        );
+        if (sepIdx > 0) {
+          noteFolderPath = currentNote.path.substring(0, sepIdx);
+        }
+      }
+
+      const savedAbsPath = await invoke<string>("save_diagram_svg", {
+        kind: diagramModal.kind,
+        svgContent,
+        existingPath: diagramModal.existingPath ?? null,
+        noteFolderPath,
+      });
+
+      const assetUrl = `${convertFileSrc(savedAbsPath)}?t=${Date.now()}`;
+      const altText =
+        diagramModal.kind === "drawio"
+          ? "Draw.io Diagram"
+          : "Excalidraw Diagram";
+
+      if (diagramModal.existingPath && diagramModal.targetPos !== undefined) {
+        // Refresh existing image node in place with cache-busted URL
+        const node = editor.state.doc.nodeAt(diagramModal.targetPos);
+        if (node && node.type.name === "image") {
+          const tr = editor.state.tr.setNodeMarkup(
+            diagramModal.targetPos,
+            undefined,
+            { ...node.attrs, src: assetUrl },
+          );
+          editor.view.dispatch(tr);
+        }
+      } else if (
+        diagramModal.isFromMermaid &&
+        diagramModal.targetPos !== undefined
+      ) {
+        // Insert editable diagram right after the Mermaid block
+        const node = editor.state.doc.nodeAt(diagramModal.targetPos);
+        const insertPos = node
+          ? diagramModal.targetPos + node.nodeSize
+          : editor.state.doc.content.size;
+        editor
+          .chain()
+          .focus()
+          .insertContentAt(insertPos, {
+            type: "image",
+            attrs: { src: assetUrl, alt: altText },
+          })
+          .run();
+      } else {
+        editor.chain().focus().setImage({ src: assetUrl, alt: altText }).run();
+      }
+
+      toast.success(
+        `Diagrama ${diagramModal.kind === "drawio" ? "Draw.io" : "Excalidraw"} guardado`,
+      );
+    },
+    [editor, diagramModal, currentNote],
+  );
 
   // Listen for slash command block math insertion
   useEffect(() => {
@@ -2695,6 +2844,26 @@ export function Editor({
           )}
         </div>
       </div>
+
+      {diagramModal && (
+        <Suspense fallback={null}>
+          {diagramModal.kind === "drawio" ? (
+            <DrawioModal
+              initialSvg={diagramModal.initialSvg}
+              initialMermaid={diagramModal.initialMermaid}
+              onSave={handleSaveDiagram}
+              onClose={() => setDiagramModal(null)}
+            />
+          ) : (
+            <ExcalidrawModal
+              initialSvg={diagramModal.initialSvg}
+              initialMermaid={diagramModal.initialMermaid}
+              onSave={handleSaveDiagram}
+              onClose={() => setDiagramModal(null)}
+            />
+          )}
+        </Suspense>
+      )}
     </div>
   );
 }
